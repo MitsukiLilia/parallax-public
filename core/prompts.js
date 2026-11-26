@@ -1,4 +1,5 @@
-// 内置译法提示词与请求格式。译法按原文语言各备一份,不开放给用户改;格式约定、译名表节、占位符说明由代码拼在后面。
+// 内置译法提示词与请求格式。译法按原文语言各备一份;用户可以另外添加自定义语言 / 译法(存在设置的 langs 里)。
+// 格式约定、译名表节、占位符说明由代码拼在后面,不交给用户写。
 
 export const DEFAULT_PROMPT = `你是一位文学译者。把下面的小说正文译成简体中文。原文通常是日语。
 
@@ -25,17 +26,40 @@ const EN_PROMPT = `你是一位文学译者。把下面的小说正文译成简�
 8. 全大写表示的喊叫与强调不保留字形，用语气、用词和标点表现；牌匾、标题、书信里的文字按中文习惯处理。
 9. 人名、地名等专有名词，译名表里没有的按通行译法音译，名与姓之间用间隔号「·」。译文里不留成句的英文。引号、括号等标点的样式照原文保留。`;
 
-/** 支持的原文语言。glossaryHint = 译名表页上「什么最该填」的提示。加一种语言 = 这里加一项 + 下面加一份译法 + translate.js 里加一条「没翻成」的判据。 */
+/** 内置的原文语言。glossaryHint = 译名表页上「什么最该填」的提示。加一种内置语言 = 这里加一项 + 下面加一份译法 + translate.js 里加一条「没翻成」的判据。 */
 export const SOURCE_LANGS = [
     { id: 'ja', label: '日语', glossaryHint: '片假名、平假名的人名最需要填,例如「カガミ → 镜」。' },
     { id: 'en', label: '英语', glossaryHint: '人名、地名和自造的词最需要填,例如「Evelyn → 伊芙琳」。' },
 ];
 const PROMPTS = { ja: DEFAULT_PROMPT, en: EN_PROMPT };
-export const normalizeLang = (lang) => (SOURCE_LANGS.some(l => l.id === lang) ? lang : SOURCE_LANGS[0].id);
-/** 这种原文语言的译法。 */
-export const promptFor = (lang) => PROMPTS[normalizeLang(lang)];
-/** 译名表页的提示,按原文语言取。 */
-export const glossaryHintFor = (lang) => SOURCE_LANGS.find(l => l.id === normalizeLang(lang)).glossaryHint;
+// 从零新建的自定义语言不知道原文是什么文字,译名表页只给一句通用的提示
+const GENERIC_GLOSSARY_HINT = '人名、地名和自造的词最需要填。';
+
+export const isBuiltinLang = (id) => SOURCE_LANGS.some(l => l.id === id);
+const builtinLang = (l) => ({ id: l.id, label: l.label, prompt: PROMPTS[l.id], residue: l.id, glossaryHint: l.glossaryHint, builtin: true });
+
+/**
+ * 按「设置 + 语言 id」取语言;找不到返回 null。
+ * 返回 { id, label, prompt, residue, glossaryHint, builtin }:
+ *   residue = 残留检查的种类(见 translate.js 的 judge)。内置的就是自己的 id;
+ *   自定义的跟着它复制来的那份内置译法(base)走,从零新建的(base 为 null)是 'none' = 不查残留。
+ */
+export function findLang(settings, id) {
+    const b = SOURCE_LANGS.find(l => l.id === id);
+    if (b) return builtinLang(b);
+    const c = (Array.isArray(settings?.langs) ? settings.langs : []).find(l => l && l.id === id);
+    if (!c) return null;
+    const base = SOURCE_LANGS.find(l => l.id === c.base);
+    return {
+        id: c.id, label: c.label, prompt: c.prompt,
+        residue: base ? base.id : 'none',
+        glossaryHint: base ? base.glossaryHint : GENERIC_GLOSSARY_HINT,
+        builtin: false,
+    };
+}
+
+/** 同 findLang,但 id 找不到(比如那个自定义语言被删了)时回退到日语。 */
+export const resolveLang = (settings, id) => findLang(settings, id) || builtinLang(SOURCE_LANGS[0]);
 
 export const GLOSSARY_HEAD = '译名表（表里有的必须照用，不得换成别的译法）';
 export const PLACEHOLDER_NOTE = '形如 ⟦1⟧ 的记号原样保留在译文中对应的位置，不翻译、不增删';

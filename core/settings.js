@@ -1,6 +1,6 @@
 // 全局设置(extensionSettings.parallax)。读取时归一化:缺项补默认值,不整份深拷贝(保持酒馆持有的同一个对象)。
 
-import { normalizeLang } from './prompts.js';
+import { findLang, isBuiltinLang, resolveLang } from './prompts.js';
 
 export const SETTINGS_KEY = 'parallax';
 
@@ -9,15 +9,28 @@ export const DEFAULT_SETTINGS = {
     auto: true,
     v: 3,                    // 设置版本:升级时迁移旧默认值用
     batchChars: 80000,
-    sourceLang: 'ja',        // 原文语言(译法内置,按语言取)
+    sourceLang: 'ja',        // 原文语言的全局值:当前预设没单独记(presets[名].lang)时用它
+    langs: [],               // 自定义语言 / 译法:[{ id, label, prompt, base }],base = 'ja' | 'en' | null(从哪份内置译法复制来的)
     exportTitles: true,      // 导出时每楼加「第N章」小标题
-    presets: {},             // { <预设名>: { tags: [...], exportTags: [...] } }
+    presets: {},             // { <预设名>: { tags: [...], exportTags: [...], lang: <语言 id> } }
     glossary: { common: '', chars: {} }, // chars: { <角色卡键>: '...' }
     profileId: '',
     customApi: { enabled: false, baseUrl: '', apiKey: '', model: '' },
 };
 
 const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+
+/** 自定义语言归一化:格式不对的、名字或译法为空的、id 与内置语言或前面的项重复的,都丢掉。 */
+function normalizeLangs(list) {
+    const seen = new Set();
+    return (Array.isArray(list) ? list : []).filter(l => {
+        if (!isObj(l) || typeof l.id !== 'string' || !l.id || isBuiltinLang(l.id) || seen.has(l.id)) return false;
+        if (typeof l.label !== 'string' || !l.label.trim() || typeof l.prompt !== 'string' || !l.prompt.trim()) return false;
+        if (l.base !== 'ja' && l.base !== 'en') l.base = null;
+        seen.add(l.id);
+        return true;
+    });
+}
 
 export function getSettings(ctx) {
     const store = ctx.extensionSettings;
@@ -43,7 +56,8 @@ export function getSettings(ctx) {
     }
     const n = Math.floor(Number(cur.batchChars));
     cur.batchChars = Number.isFinite(n) && n >= 200 ? n : DEFAULT_SETTINGS.batchChars;
-    cur.sourceLang = normalizeLang(cur.sourceLang);
+    cur.langs = normalizeLangs(cur.langs);
+    cur.sourceLang = resolveLang(cur, cur.sourceLang).id;
     cur.exportTitles = cur.exportTitles !== false;
     return cur;
 }
@@ -63,6 +77,29 @@ export function currentPresetName(ctx) {
 export function presetTags(ctx, s = getSettings(ctx)) {
     const p = s.presets[currentPresetName(ctx)];
     return Array.isArray(p?.tags) ? p.tags.filter(t => typeof t === 'string' && t.trim()) : [];
+}
+
+/**
+ * 生效的原文语言(resolveLang 的返回形状):当前预设单独记了、而且那个语言还在,就用它;否则用全局的 sourceLang。
+ * 每次用的时候现取,切预设后自然生效,不监听预设切换。
+ */
+export function effectiveLang(ctx, s = getSettings(ctx)) {
+    const id = s.presets[currentPresetName(ctx)]?.lang;
+    return (typeof id === 'string' && findLang(s, id)) || resolveLang(s, s.sourceLang);
+}
+
+/** 记下当前预设选的语言(展开保留这个预设的其他字段)。 */
+export function setPresetLang(ctx, s, id) {
+    const name = currentPresetName(ctx);
+    s.presets[name] = { ...(s.presets[name] || {}), lang: id };
+}
+
+/** 给新的自定义语言起一个 id:不与内置语言、已有的自定义语言重复。 */
+export function newLangId(s) {
+    const taken = new Set((s.langs || []).map(l => l.id));
+    let id;
+    do { id = `custom-${Date.now().toString(36)}${Math.floor(Math.random() * 1296).toString(36)}`; } while (taken.has(id) || isBuiltinLang(id));
+    return id;
 }
 
 /** 当前角色卡:{ key, name };群聊或没打开角色时返回 null。 */

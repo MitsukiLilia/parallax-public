@@ -140,6 +140,8 @@
 .px-area { resize: vertical; line-height: 1.6; font-size: 15px; }
 .px-area-tall { min-height: 280px; }
 select.px-input { appearance: auto; }
+/* 自定义语言的编辑区:和上面的下拉隔开一条线 */
+.px-lang-edit { margin-top: 10px; padding-top: 4px; border-top: 1px solid var(--line); }
 
 
 /* 页签 */

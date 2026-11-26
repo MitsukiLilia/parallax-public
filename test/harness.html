@@ -136,6 +136,11 @@ function drawFloor(id) {
 function redrawChat() { $('chat').innerHTML = ''; world.chat.forEach((_, i) => drawFloor(i)); }
 const shownText = (id) => document.querySelector(`#chat .mes[mesid="${id}"] .mes_text`)?.textContent;
 const floorBtn = (id) => document.querySelector(`#chat .mes[mesid="${id}"] .parallax-mes-btn`);
+const editBtn = (id) => document.querySelector(`#chat .mes[mesid="${id}"] .parallax-edit-btn`);
+const floorEl = (id) => document.querySelector(`#chat .mes[mesid="${id}"]`);
+const editBox = (id) => floorEl(id)?.querySelector('.parallax-edit');
+const segNodes = (id) => [...(editBox(id)?.querySelectorAll('.parallax-seg') || [])];
+const isHidden = (el) => !el || getComputedStyle(el).display === 'none';
 
 // ── 加载插件 ──
 const mod = await import('../index.js');
@@ -143,6 +148,10 @@ const { gate, status } = mod.api;
 const segMod = await import('../core/segment.js');
 const storeMod = await import('../core/store.js');
 const settingsMod = await import('../core/settings.js');
+const segEditMod = await import('../ui/segedit.js');
+// 「是否放弃改动」的确认框:测试里不弹真的,记下问过几次、按 confirmAnswer 回答
+const asked = { n: 0, answer: true };
+segEditMod.segEditConfig.confirm = () => { asked.n++; return asked.answer; };
 gate.config.saveDelay = 0;
 const S = (o) => Object.assign(settingsMod.getSettings(makeCtx()), o);
 
@@ -632,6 +641,246 @@ T('H91 保存:走酒馆的防抖保存;自己定时的那条路切聊天后不�
     floorBtn(id).click();
     await tick(20);
     check('H91.4 正常情况照常保存', counters.saves >= 1);
+});
+
+T('H11 按段改译文:进入、保存、重翻此段、编辑态期间不重画、退出补画', async () => {
+    await resetWorld();
+    const id = await generate(SAMPLE);
+    const m = world.chat[id];
+    const units = segMod.segment(SAMPLE, ['content']).units;
+    const bare = pushFloor({ mes: SAMPLE.replace('夕方', '朝') });
+    const user = pushFloor({ mes: '本文です。', is_user: true });
+    check('H11.1 有译文的楼显示「改译文」按钮,紧挨在切换按钮后面', !isHidden(editBtn(id)) && floorBtn(id).nextElementSibling === editBtn(id));
+    check('H11.2 没有译文的楼、用户楼不显示', isHidden(editBtn(bare)) && isHidden(editBtn(user)));
+    const textEl = floorEl(id).querySelector('.mes_text');
+    const htmlBefore = textEl.innerHTML;
+    editBtn(id).click();
+    check('H11.3 进入编辑态:按钮高亮,正文区藏起,列表并排在它后面', editBtn(id).classList.contains('parallax-on') && isHidden(textEl) && textEl.nextElementSibling === editBox(id));
+    check('H11.4 列表顶上有说明', editBox(id).querySelector('.parallax-edit-note')?.textContent === segEditMod.EDIT_NOTE);
+    eq('H11.5 每段一个块', segNodes(id).length, 3);
+    check('H11.6 块里是这一段当前的译文', segNodes(id).every((n, i) => n.querySelector('.parallax-seg-text').textContent === m.extra.parallax.segs[units[i].fp]));
+    check('H11.7 酒馆画的正文区没被动过', textEl.innerHTML === htmlBefore);
+    const blocks = counters.blocks;
+    gate.refreshFloor(makeCtx(), id, { force: true });
+    drawFloor(id); // 别的扩展按消息数据把正文区重画一遍
+    check('H11.8 编辑态期间插件不重画这一楼,别人重画正文区也冲不掉列表', counters.blocks === blocks && !!editBox(id) && segNodes(id).length === 3);
+
+    segNodes(id)[1].click();
+    const openNode = () => editBox(id).querySelector('.parallax-seg-open');
+    check('H11.9 点开一段:上面是原文,中间是译文文本框,下面三个按钮', openNode()?.querySelector('.parallax-seg-src').textContent === units[1].core
+        && openNode().querySelector('textarea').value === m.extra.parallax.segs[units[1].fp]
+        && [...openNode().querySelectorAll('button')].map(b => b.textContent).join('|') === '保存|取消|重翻此段');
+    check('H11.10 文本框不是酒馆的编辑框', !floorEl(id).querySelector('.edit_textarea'));
+    eq('H11.11 同一时间只展开一段', editBox(id).querySelectorAll('.parallax-seg-open').length, 1);
+    openNode().querySelector('textarea').value = '改到一半';
+    asked.n = 0; asked.answer = false;
+    segNodes(id)[0].click();
+    check('H11.12 有没保存的改动时点别的段先问;不放弃就留在原处', asked.n === 1 && Number(openNode().dataset.i) === 1 && openNode().querySelector('textarea').value === '改到一半');
+    asked.answer = true;
+    segNodes(id)[0].click();
+    check('H11.13 放弃后展开另一段', asked.n === 2 && Number(openNode().dataset.i) === 0);
+    openNode().querySelector('[data-act="save"]').click();
+    check('H11.14 文字没变点保存:不算手改', !m.extra.parallax.manual && !openNode());
+
+    segNodes(id)[1].click();
+    openNode().querySelector('textarea').value = '  手改的译文<b>甲</b>  ';
+    counters.saves = 0;
+    openNode().querySelector('[data-act="save"]').click();
+    await tick(10);
+    check('H11.15 保存:译文写进记录并标成手改', m.extra.parallax.segs[units[1].fp] === '手改的译文<b>甲</b>' && m.extra.parallax.manual?.[units[1].fp] === true);
+    check('H11.16 列表刷新,手改段带标记,标签按原样文字显示', segNodes(id)[1].classList.contains('parallax-seg-manual') && segNodes(id)[1].querySelector('.parallax-seg-text').textContent === '手改的译文<b>甲</b>' && !segNodes(id)[1].querySelector('b') && !segNodes(id)[0].classList.contains('parallax-seg-manual'));
+    check('H11.17 显示数据跟着改,正文不改,排了保存', m.extra.display_text.includes('手改的译文<b>甲</b>') && m.mes === SAMPLE && counters.saves >= 1);
+    eq('H11.18 保存也不重画正文区', counters.blocks, blocks);
+
+    // 重翻此段:成功
+    segNodes(id)[1].click();
+    let release;
+    fx.gate = new Promise(r => { release = r; });
+    const calls = fx.calls.length;
+    openNode().querySelector('[data-act="redo"]').click();
+    await tick(10);
+    check('H11.19 重翻进行中:这一段忙碌,三个按钮不可点', openNode()?.classList.contains('parallax-seg-busy') && [...openNode().querySelectorAll('button')].every(b => b.disabled));
+    release(); fx.gate = null;
+    await gate.whenIdle(); await tick(10);
+    eq('H11.20 只发了这一段', [...fx.calls.at(-1).prompt.matchAll(/\[\[\d+\]\]/g)].length, 1);
+    check('H11.21 完成后列表是新译文,手改标记清掉', fx.calls.length === calls + 1 && !openNode() && !m.extra.parallax.manual
+        && segNodes(id)[1].querySelector('.parallax-seg-text').textContent === m.extra.parallax.segs[units[1].fp] && !m.extra.parallax.segs[units[1].fp].includes('手改') && !segNodes(id)[1].classList.contains('parallax-seg-manual'));
+    // 重翻此段:失败
+    segNodes(id)[0].click();
+    openNode().querySelector('textarea').value = '手改第一段';
+    openNode().querySelector('[data-act="save"]').click();
+    segNodes(id)[0].click();
+    fx.fail = { error: { message: 'HTTP 401 Unauthorized' } };
+    openNode().querySelector('[data-act="redo"]').click();
+    await gate.whenIdle(); await tick(10);
+    fx.fail = null;
+    check('H11.22 重翻失败:译文和手改标记都不动,这一段保持展开、按钮恢复', m.extra.parallax.segs[units[0].fp] === '手改第一段' && m.extra.parallax.manual?.[units[0].fp] === true
+        && Number(openNode()?.dataset.i) === 0 && [...openNode().querySelectorAll('button')].every(b => !b.disabled));
+    openNode().querySelector('[data-act="cancel"]').click();
+    check('H11.23 取消收起', !openNode());
+    // 翻译任务写回后列表跟着刷新
+    gate.retranslateFloor(makeCtx(), id);
+    await gate.whenIdle(); await tick(10);
+    check('H11.24 别的任务写回后列表跟着刷新,手改段还在', segNodes(id).every((n, i) => n.querySelector('.parallax-seg-text').textContent === m.extra.parallax.segs[units[i].fp]) && m.extra.parallax.segs[units[0].fp] === '手改第一段');
+    eq('H11.25 整个编辑态期间都没重画正文区', counters.blocks, blocks);
+
+    // 退出:再点一次按钮
+    const seen = [];
+    const spy = (mid) => { seen.push(Number(mid)); };
+    eventSource.on(eventTypes.MESSAGE_UPDATED, spy);
+    editBtn(id).click();
+    await gate.whenIdle(); await tick(30);
+    eventSource.removeListener(eventTypes.MESSAGE_UPDATED, spy);
+    check('H11.26 退出:列表拿掉,正文区放出来并补画成当前译文', !editBox(id) && !isHidden(textEl) && !editBtn(id).classList.contains('parallax-on') && counters.blocks === blocks + 1 && shownText(id) === m.extra.display_text && shownText(id).includes('手改第一段'));
+    check('H11.27 补画后照常通知别的扩展', seen.includes(id), JSON.stringify(seen));
+
+    // 正在看原文时进入:先切回译文
+    floorBtn(id).click();
+    check('H11.28 (准备)已切到原文', m.extra.parallax.off === true && shownText(id) === SAMPLE);
+    editBtn(id).click();
+    check('H11.29 进入时切回译文', m.extra.parallax.off === false && typeof m.extra.display_text === 'string' && !!editBox(id) && floorBtn(id).classList.contains('parallax-on'));
+    // 编辑态里点切换按钮去看原文:编辑态让位
+    floorBtn(id).click();
+    check('H11.30 切去看原文时自动退出,页面是原文', !editBox(id) && !isHidden(textEl) && shownText(id) === SAMPLE);
+    floorBtn(id).click();
+
+    // 同一时间只有一楼
+    const id2 = await generate(SAMPLE.replace('夕方', '夜'));
+    editBtn(id).click();
+    editBtn(id2).click();
+    check('H11.31 进入另一楼时先退出上一楼', !editBox(id) && !!editBox(id2) && !editBtn(id).classList.contains('parallax-on') && shownText(id) === m.extra.display_text);
+    editBtn(id2).click();
+
+    // 自动退出
+    editBtn(id).click();
+    floorEl(id).querySelector('.mes_edit').click();
+    check('H11.32 点酒馆原生的编辑按钮:自动退出并画回正文', !editBox(id) && !isHidden(textEl) && shownText(id) === m.extra.display_text);
+    editBtn(id).click();
+    await eventSource.emit(eventTypes.MESSAGE_SWIPED, id);
+    check('H11.33 切 swipe:自动退出', !editBox(id) && !floorEl(id).classList.contains('parallax-editing'));
+    editBtn(id).click();
+    await eventSource.emit(eventTypes.MESSAGE_DELETED, world.chat.length);
+    check('H11.34 删楼:自动退出', !editBox(id));
+    editBtn(id).click();
+    await eventSource.emit(eventTypes.MORE_MESSAGES_LOADED);
+    check('H11.35 加载更多消息:自动退出', !editBox(id) && shownText(id) === m.extra.display_text);
+    // 原生编辑框开着时不进入
+    textEl.innerHTML = '<textarea class="edit_textarea"></textarea>';
+    editBtn(id).click();
+    check('H11.36 原生编辑框开着时不进入编辑态', !editBox(id) && !!textEl.querySelector('.edit_textarea'));
+    drawFloor(id);
+    editBtn(id).click();
+    gate.clearChatTranslations(makeCtx());
+    await gate.whenIdle(); await tick(10);
+    check('H11.37 清除本聊天译文:自动退出,页面回到原文,按钮藏起', !editBox(id) && shownText(id) === SAMPLE && isHidden(editBtn(id)));
+    const id3 = await generate(SAMPLE.replace('夕方', '昼'));
+    editBtn(id3).click();
+    const box3 = editBox(id3);
+    await resetWorld();
+    check('H11.38 切聊天:自动退出', !box3.isConnected && mod.api.segEdit.editingId === -1);
+});
+
+T('H12 自定义语言 / 译法,原文语言按预设记', async () => {
+    await resetWorld();
+    const p = mod.api.panel;
+    p.open('settings');
+    const sh = p.shadow;
+    const st = () => settingsMod.getSettings(makeCtx());
+    const sel = () => sh.querySelector('select[data-set="sourceLang"]');
+    const act = (a) => sh.querySelector(`[data-action="${a}"]`);
+    const type = (q, v) => { const el = sh.querySelector(q); el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); };
+    check('H12.1 下拉只有内置两种,内置的没有编辑和删除', sel().options.length === 2 && !act('lang-edit') && !act('lang-del') && !!act('lang-add'));
+    check('H12.2 提示写明按预设各记一份并显示预设名', sh.textContent.includes('按预设各记一份') && sh.textContent.includes('测试预设'));
+    act('lang-add').click();
+    check('H12.3 编辑区:名字、从内置复制、译法、固定提示', !!sh.querySelector('[data-lang-field="label"]') && !!sh.querySelector('[data-lang-copy]') && !!sh.querySelector('textarea[data-lang-field="prompt"]')
+        && sh.textContent.includes('只写怎么译（文风、称呼、语气等）。不要写输出格式、段落编号规则或译名表，这些由插件自动拼在后面。'));
+    type('[data-lang-field="label"]', '英语·自家译法');
+    const copy = sh.querySelector('[data-lang-copy]');
+    copy.value = 'en'; copy.dispatchEvent(new Event('change', { bubbles: true }));
+    check('H12.4 从内置复制:填进英语译法,名字没被冲掉', sh.querySelector('textarea[data-lang-field="prompt"]').value.includes('原文通常是英语') && sh.querySelector('[data-lang-field="label"]').value === '英语·自家译法');
+    type('textarea[data-lang-field="prompt"]', '自家的译法正文。');
+    act('lang-save').click();
+    const made = st().langs[0];
+    check('H12.5 保存:记下 base,id 不与内置冲突', st().langs.length === 1 && made.label === '英语·自家译法' && made.prompt === '自家的译法正文。' && made.base === 'en' && made.id !== 'ja' && made.id !== 'en');
+    check('H12.6 选给了当前预设,预设的标签勾选还在', st().presets['测试预设'].lang === made.id && JSON.stringify(st().presets['测试预设'].tags) === '["content"]' && st().sourceLang === 'ja');
+    check('H12.7 下拉多了一项且选中,出现编辑和删除', sel().options.length === 3 && sel().value === made.id && !!act('lang-edit') && !!act('lang-del'));
+    const id = await generate(SAMPLE);
+    check('H12.8 翻译用的是自定义译法,格式约定仍由插件拼在后面', fx.calls[0].systemPrompt.startsWith('自家的译法正文。') && fx.calls[0].systemPrompt.includes('parallax_output'));
+    check('H12.9 这一楼照常翻成', world.chat[id].extra.parallax?.missing === 0);
+    world.preset = '另一个预设';
+    p.renderNow();
+    check('H12.10 换预设:没单独记的用全局值,不显示编辑和删除', sel().value === 'ja' && !act('lang-edit'));
+    world.preset = '测试预设';
+    p.renderNow();
+    act('lang-edit').click();
+    check('H12.11 编辑:带出原来的内容', sh.querySelector('[data-lang-field="label"]').value === '英语·自家译法' && sh.querySelector('[data-lang-copy]').value === 'en');
+    type('[data-lang-field="label"]', '改过的名字');
+    act('lang-save').click();
+    check('H12.12 编辑保存:同一项改名,不新增', st().langs.length === 1 && st().langs[0].label === '改过的名字' && st().langs[0].id === made.id);
+    act('lang-add').click();
+    type('[data-lang-field="label"]', '');
+    act('lang-save').click();
+    eq('H12.13 名字或译法为空不保存', st().langs.length, 1);
+    type('[data-lang-field="label"]', '从零写的');
+    type('textarea[data-lang-field="prompt"]', '从零写的译法。');
+    act('lang-save').click();
+    const scratch = st().langs[1];
+    check('H12.14 从零新建:base 为空', scratch?.base === null && sel().value === scratch.id);
+    p.goto('glossary');
+    check('H12.15 译名表页的提示跟着生效的语言走(无 base = 通用那一句)', sh.textContent.includes('人名、地名和自造的词最需要填。') && !sh.textContent.includes('Evelyn'));
+    p.goto('settings');
+    act('lang-del').click();
+    check('H12.16 删除要确认一次', st().langs.length === 2 && act('lang-del').textContent.includes('再点一次'));
+    act('lang-del').click();
+    check('H12.17 删除后回到全局的语言', st().langs.length === 1 && sel().value === 'ja' && !act('lang-del'));
+    sel().value = 'en'; sel().dispatchEvent(new Event('change', { bubbles: true }));
+    check('H12.18 下拉改的是当前预设那一份', st().presets['测试预设'].lang === 'en' && st().sourceLang === 'ja');
+    p.close();
+});
+
+T('H13 重翻最新一楼', async () => {
+    await resetWorld();
+    const p = mod.api.panel;
+    p.open('home');
+    const sh = p.shadow;
+    const redo = () => sh.querySelector('[data-action="redo-latest"]');
+    check('H13.1 没有 AI 楼时不可点', redo()?.textContent.includes('重翻最新一楼') && redo().disabled);
+    const id = await generate(SAMPLE);
+    const m = world.chat[id];
+    const units = segMod.segment(SAMPLE, ['content']).units;
+    p.renderNow();
+    check('H13.2 有译文后可点', !redo().disabled);
+    redo().click();
+    check('H13.3 先确认:没有手改段时不写括号那半句', sh.querySelector('[data-role="redo-ask"]')?.textContent.startsWith('将重新翻译第 1 楼未手改的 3 段。') && fx.calls.length === 1);
+    p.goto('home'); sh.querySelector('[data-page="home"]').click(); // 换页签 = 取消确认
+    check('H13.4 没确认就不发请求', !sh.querySelector('[data-role="redo-ask"]') && fx.calls.length === 1);
+    gate.saveManualSeg(makeCtx(), id, units[1].fp, '手改的第二段');
+    p.renderNow();
+    redo().click();
+    check('H13.5 确认句写明重翻几段、保留几段', sh.querySelector('[data-role="redo-ask"]')?.textContent.startsWith('将重新翻译第 1 楼未手改的 2 段（手改过的 1 段保留）。'), sh.querySelector('[data-role="redo-ask"]')?.textContent);
+    redo().click();
+    await gate.whenIdle(); await tick(10);
+    eq('H13.6 确认后发 1 次请求', fx.calls.length, 2);
+    eq('H13.7 只送没手改的两段', [...fx.calls[1].prompt.matchAll(/\[\[\d+\]\]/g)].length, 2);
+    check('H13.8 手改段保留', m.extra.parallax.segs[units[1].fp] === '手改的第二段' && m.extra.parallax.manual[units[1].fp] === true && m.extra.display_text.includes('手改的第二段'));
+    // 失败时旧译文保留
+    const before = JSON.stringify(m.extra.parallax.segs);
+    fx.fail = { error: { message: 'HTTP 401 Unauthorized' } };
+    p.renderNow(); redo().click(); redo().click();
+    await gate.whenIdle(); await tick(10);
+    fx.fail = null;
+    check('H13.9 重翻失败:旧译文原样保留', JSON.stringify(m.extra.parallax.segs) === before && status.last?.kind === 'error');
+    // 全是手改段
+    gate.saveManualSeg(makeCtx(), id, units[0].fp, '手改一');
+    gate.saveManualSeg(makeCtx(), id, units[2].fp, '手改三');
+    const calls = fx.calls.length;
+    p.renderNow(); redo().click();
+    await tick(10);
+    check('H13.10 全是手改段:提示没有可重翻的,不发请求', sh.querySelector('.px-toast').textContent.includes('没有可重翻的段落') && !sh.querySelector('[data-role="redo-ask"]') && fx.calls.length === calls);
+    S({ enabled: false });
+    p.renderNow();
+    check('H13.11 Parallax 关闭时不可点', redo().disabled);
+    p.close();
 });
 
 async function runAll() {

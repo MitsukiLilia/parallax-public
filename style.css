@@ -1,14 +1,61 @@
-/* 注入到酒馆页面本身的少量样式:魔杖菜单项、每楼按钮。面板的样式全在 ui/panel.css(Shadow DOM 内)。 */
+/* 注入到酒馆页面本身的少量样式:魔杖菜单项、每楼按钮、按段改译文的列表。面板的样式全在 ui/panel.css(Shadow DOM 内)。
+   这里的颜色一律取酒馆主题变量(--SmartTheme*),深浅主题都跟着走;纯色,无渐变。 */
 #parallax-menu-item { display: flex; align-items: center; gap: 8px; }
 #parallax-menu-item svg { width: 16px; height: 16px; flex-shrink: 0; }
 
-.mes_button.parallax-mes-btn { display: inline-flex; align-items: center; justify-content: center; }
-.mes_button.parallax-mes-btn svg { width: 1.15em; height: 1.15em; pointer-events: none; }
+.mes_button.parallax-mes-btn,
+.mes_button.parallax-edit-btn { display: inline-flex; align-items: center; justify-content: center; }
+.mes_button.parallax-mes-btn svg,
+.mes_button.parallax-edit-btn svg { width: 1.15em; height: 1.15em; pointer-events: none; }
 /* 只给 AI 楼:用户楼、系统楼不显示 */
 .mes[is_user="true"] .parallax-mes-btn,
-.mes[is_system="true"] .parallax-mes-btn { display: none; }
+.mes[is_system="true"] .parallax-mes-btn,
+.mes[is_user="true"] .parallax-edit-btn,
+.mes[is_system="true"] .parallax-edit-btn { display: none; }
+/* 「改译文」:这一楼没有译文时不显示;编辑态下高亮 */
+.mes_button.parallax-edit-btn.parallax-none { display: none; }
+.mes_button.parallax-edit-btn.parallax-on { color: var(--SmartThemeQuoteColor, currentColor); opacity: 1; }
 /* 正在显示译文:颜色跟随主题的引文色,和「有译文但在看原文」区分开 */
 .mes_button.parallax-mes-btn.parallax-on { color: var(--SmartThemeQuoteColor, currentColor); opacity: .85; }
 .mes_button.parallax-mes-btn.parallax-busy { opacity: 1; animation: parallax-pulse 1.1s ease-in-out infinite; }
 @keyframes parallax-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }
 @media (prefers-reduced-motion: reduce) { .mes_button.parallax-mes-btn.parallax-busy { animation: none; outline: 1px dashed currentColor; } }
+
+/* ── 按段改译文 ── */
+/* 编辑态期间正文区只是藏起来,不动它里面的内容;段落列表并排放在它后面 */
+.mes.parallax-editing .mes_text { display: none; }
+.parallax-edit { padding: 4px 0 8px; color: var(--SmartThemeBodyColor, inherit); }
+.parallax-edit-note { margin: 0 0 8px; font-size: .85em; opacity: .75; }
+.parallax-seg {
+    margin: 0 0 6px; padding: 6px 8px; border-radius: 6px; cursor: pointer;
+    border: 1px solid transparent; border-left: 2px solid transparent;
+}
+.parallax-seg:hover, .parallax-seg:focus-visible { border-color: var(--SmartThemeBorderColor, currentColor); border-left-color: var(--SmartThemeBorderColor, currentColor); outline: none; }
+.parallax-seg-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* 手改过的段落:左边一道细线,不抢眼 */
+.parallax-seg.parallax-seg-manual, .parallax-seg.parallax-seg-manual:hover { border-left-color: var(--SmartThemeQuoteColor, currentColor); }
+.parallax-seg-missing .parallax-seg-text { opacity: .7; }
+.parallax-seg-tag {
+    display: inline-block; margin-bottom: 2px; padding: 0 6px; border-radius: 4px; font-size: .8em;
+    border: 1px solid var(--SmartThemeBorderColor, currentColor); opacity: .8;
+}
+.parallax-seg-open { cursor: default; border-color: var(--SmartThemeBorderColor, currentColor); border-left-color: var(--SmartThemeBorderColor, currentColor); }
+.parallax-seg-src { margin-bottom: 6px; font-size: .88em; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--SmartThemeEmColor, inherit); opacity: .85; }
+.parallax-seg-input {
+    display: block; width: 100%; box-sizing: border-box; min-height: 5em; padding: 6px 8px; border-radius: 6px; resize: vertical;
+    font: inherit; line-height: 1.5; color: var(--SmartThemeBodyColor, inherit);
+    background: var(--SmartThemeBlurTintColor, transparent); border: 1px solid var(--SmartThemeBorderColor, currentColor);
+}
+.parallax-seg-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.parallax-seg-btn {
+    min-height: 36px; padding: 4px 14px; border-radius: 6px; cursor: pointer; font: inherit;
+    color: var(--SmartThemeBodyColor, inherit); background: var(--SmartThemeBlurTintColor, transparent);
+    border: 1px solid var(--SmartThemeBorderColor, currentColor);
+}
+.parallax-seg-btn:disabled, .parallax-seg-input:disabled { opacity: .5; cursor: default; }
+.parallax-seg-busy { animation: parallax-pulse 1.1s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .parallax-seg-busy { animation: none; outline: 1px dashed currentColor; } }
+/* 保险:编辑态期间酒馆的原生编辑框经别的路径(快捷键之类)开在了藏着的正文区里——让编辑框露出来,列表让位。
+   正常点编辑按钮的路径在 index.js 里已经先退出编辑态,走不到这里。 */
+.mes.parallax-editing:has(.edit_textarea) .mes_text { display: block; }
+.mes.parallax-editing:has(.edit_textarea) .parallax-edit { display: none; }

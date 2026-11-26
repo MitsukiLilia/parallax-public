@@ -12,8 +12,10 @@ export const hasKana = (s) => KANA_RE.test(String(s ?? ''));
 // 英语:人名、缩写会合法留在译文里,所以不看有没有拉丁字母,看有没有连着 4 个以上的英文单词。
 const EN_RUN_RE = /(?:[A-Za-z][A-Za-z'’-]*[\s,.;:!?"“”‘’—–-]+){3}[A-Za-z]/;
 export const hasEnglishRun = (s) => EN_RUN_RE.test(String(s ?? ''));
-const RESIDUE = { ja: hasKana, en: hasEnglishRun };
-const hasResidue = (lang, s) => (RESIDUE[lang] || RESIDUE.ja)(s);
+// 'none' = 不查残留(从零新建的自定义语言:不知道原文是什么文字,没有判据可用)。
+const RESIDUE = { ja: hasKana, en: hasEnglishRun, none: () => false };
+// 只有不认识的取值才回退到假名检查;'none' 必须真的不查,所以按「有没有这一项」判断,不按真假值。
+const hasResidue = (kind, s) => (Object.hasOwn(RESIDUE, kind) ? RESIDUE[kind] : RESIDUE.ja)(s);
 
 // ── 译名表 ──
 
@@ -121,7 +123,8 @@ function placeholderOk(src, out) {
 
 /**
  * 判定一段有没有翻成。返回 null = 翻成了(或短文本原样返回,接受为不用翻);否则返回原因。
- * 原因:missing 缺号 / empty 空 / placeholder 占位符对不上 / same 原样返回且原文较长 / kana 残留原文文字(日语 = 假名,英语 = 连着 4 个以上英文单词)
+ * 原因:missing 缺号 / empty 空 / placeholder 占位符对不上 / same 原样返回且原文较长 / kana 残留原文文字
+ * lang 是残留检查的种类:'ja' 查假名、'en' 查连着 4 个以上英文单词、'none' 不查残留(前四条照查)。
  */
 export function judge(masked, text, lang = 'ja') {
     if (text === undefined || text === null) return 'missing';
@@ -166,6 +169,7 @@ const errText = (err) => String(err?.message || err?.error?.message || err);
  * 跑一次翻译任务。
  *   units: [{ fp, masked, tokens }]
  *   call(systemPrompt, userContent) → Promise<string>:模型调用;抛错 = 调用本身失败,不重试
+ *   lang: 残留检查的种类,同 judge
  *   onProgress({ batch, batches, retry, requests })
  * 返回 { done: Map<fp, 已还原的译文>, failed: Map<fp, 原因>, requests, error }
  * 规则:批内一次回来后只补没翻成的;一次请求毫无新增就把剩余对半拆开(只剩一段则再试一次后放弃);总请求数硬上限 maxRequests。

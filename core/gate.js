@@ -1,11 +1,11 @@
 // 触发门闸与任务队列。
 // 门闸:只有「正常生成、没被停、AI 楼、有正文」的渲染事件才自动翻;每次没翻都留一句原因给面板。
 // 队列:同一时间只跑一个任务;写回前核对聊天、楼层、swipe、原文指纹,对不上就只存仍然对得上的段落或整个丢弃。
+// 重翻(整楼 / 单段)也走这条队列,只是段落按任务带的指纹集合取,不按「缺哪段」取。
 
-import { getSettings, presetTags, currentCharacter } from './settings.js';
+import { getSettings, presetTags, currentCharacter, effectiveLang } from './settings.js';
 import { callLLM, llmOptsFrom } from './llm.js';
 import { mergeGlossary, translateUnits } from './translate.js';
-import { promptFor } from './prompts.js';
 import { segment } from './segment.js';
 import * as store from './store.js';
 import { status, emitChange, pushNotice } from './bus.js';
@@ -195,20 +195,46 @@ export function refreshFloor(ctx, mesId, { force = false } = {}) {
 
 // ── 队列 ──
 
-const taskKey = (chatId, mesId, m) => `${chatId}|${mesId}|${m.swipe_id ?? 0}|${store.srcFingerprint(m.mes)}`;
+// 重翻任务的键带上「要重翻哪些段落」:它和同一楼的普通任务(只翻缺的段落)要做的事不一样,
+// 谁也不能把谁当成重复任务吞掉;同一组段落的重翻连点两次才算重复。
+const taskKey = (chatId, mesId, m, redo) =>
+    `${chatId}|${mesId}|${m.swipe_id ?? 0}|${store.srcFingerprint(m.mes)}${redo ? `|redo:${[...redo].sort().join(',')}` : ''}`;
 
-/** 入队一楼。mode: 'auto' | 'manual' | 'fill' | 'bulk'(成批补翻)。同键任务不重复入队。返回是否入队。 */
-export function enqueue(ctx, mesId, mode = 'manual') {
+/**
+ * 入队一楼。mode: 'auto' | 'manual' | 'fill' | 'bulk'(成批补翻) | 'redo'(重翻)。同键任务不重复入队。返回是否入队。
+ * 重翻任务另带:
+ *   redo: Set<段落指纹>,要重翻的段落。任务按它取段落,不看缺不缺;旧译文留到新译文写回的那一刻才被盖掉,所以失败时旧的还在。
+ *   overwriteManual: 手改过的段落也照翻,成功后清掉手改标记(「重翻此段」:用户点名要重翻这一段)。
+ *   onDone(written: Set<fp>): 任务结束(成功、失败、被丢弃、被撤掉)时叫一次,written 是真的写进去的段落。
+ */
+export function enqueue(ctx, mesId, mode = 'manual', { redo = null, overwriteManual = false, onDone = null } = {}) {
     const m = ctx.chat?.[mesId];
     if (!m) return false;
     const chatId = chatIdOf(ctx);
-    const key = taskKey(chatId, mesId, m);
+    const key = taskKey(chatId, mesId, m, redo);
     if (running?.key === key || queue.some(t => t.key === key)) return false;
-    queue.push({ key, chatId, mesId, swipeId: m.swipe_id ?? 0, src: store.srcFingerprint(m.mes), mode, epoch });
+    queue.push({ key, chatId, mesId, swipeId: m.swipe_id ?? 0, src: store.srcFingerprint(m.mes), mode, epoch, redo, overwriteManual, onDone });
     status.queued = queue.length;
     emitChange();
     pump();
     return true;
+}
+
+const NOTHING = new Set();
+function finish(task) {
+    try { task.onDone?.(task.written || NOTHING); } catch (err) { console.warn('[Parallax] 任务收尾回调失败', err); }
+}
+
+/** 把排队中符合条件的任务撤掉(等结果的一方照样收到「什么都没写」)。返回撤掉的数量。 */
+function dropQueued(pred) {
+    let n = 0;
+    for (let i = queue.length - 1; i >= 0; i--) {
+        if (!pred(queue[i])) continue;
+        finish(queue.splice(i, 1)[0]);
+        n++;
+    }
+    status.queued = queue.length;
+    return n;
 }
 
 function pump() {
@@ -219,7 +245,7 @@ function pump() {
     running = next;
     runTask(next)
         .catch(err => { console.warn('[Parallax] 任务异常', err); status.busy = null; status.last = { ts: Date.now(), mesId: next.mesId, kind: 'error', missing: 0, msg: String(err?.message || err) }; })
-        .finally(() => { running = null; emitChange(); pump(); });
+        .finally(() => { running = null; finish(next); emitChange(); pump(); });
 }
 
 /** 队列跑空、通知也都发完了,才放行等待的人。 */
@@ -255,13 +281,19 @@ async function runTask(task) {
         status.last = { ts: Date.now(), mesId: task.mesId, kind: 'error', missing: 0, msg: '这楼没找到勾选的标签' };
         return;
     }
-    const units = store.missingUnits(m, tags);
+    const keepOff = task.mode === 'fill' || task.mode === 'bulk' || task.mode === 'redo';
+    // 重翻:按任务带的指纹集合取段落(这些段落本来有译文,missingUnits 里找不到它们)。
+    // 整楼重翻不碰手改过的段落:入队之后才手改的也算,所以到这里再筛一次。
+    const units = task.redo
+        ? seg.units.filter(u => task.redo.has(u.fp) && (task.overwriteManual || !store.isManual(m, u.fp)))
+        : store.missingUnits(m, tags);
     if (!units.length) {
+        if (task.redo) return;
         if (!store.getRecord(m) && !seg.units.length) {
             status.last = { ts: Date.now(), mesId: task.mesId, kind: 'ok', missing: 0, msg: '这楼没有需要翻译的文字' };
             return;
         }
-        store.writeResults(m, tags, null, { keepOff: task.mode === 'fill' || task.mode === 'bulk' });
+        store.writeResults(m, tags, null, { keepOff });
         store.renderDisplay(m, tags);
         redraw(ctx, task.mesId);
         scheduleSave();
@@ -273,8 +305,10 @@ async function runTask(task) {
     status.busy = { mesId: task.mesId, batch: 0, batches: 0, retry: false };
     emitChange(); // 按钮的进行态由订阅 bus 的一方更新,不重画正文
     const call = (system, user) => selfCall(() => (env.call || defaultCall)(ctx, system, user, s));
+    // 语言在任务开始时取:当前预设记的那个,没有就用全局的
+    const lang = effectiveLang(ctx, s);
     const res = await translateUnits(units, {
-        call, prompt: promptFor(s.sourceLang), lang: s.sourceLang, glossary, batchChars: s.batchChars,
+        call, prompt: lang.prompt, lang: lang.residue, glossary, batchChars: s.batchChars,
         onProgress: (p) => { status.busy = { mesId: task.mesId, batch: p.batch, batches: p.batches, retry: p.retry }; emitChange(); },
     });
     status.busy = null;
@@ -292,21 +326,29 @@ async function runTask(task) {
     }
     const intact = store.srcFingerprint(m2.mes) === task.src && (m2.swipe_id ?? 0) === task.swipeId;
     const tags2 = intact ? tags : tagsForFloor(ctx2, m2);
+    // 翻译期间用户手改了其中的段落:手改的优先,模型的结果不盖上去(「重翻此段」是用户点名要盖的,除外)
+    const done = task.overwriteManual ? res.done : new Map([...res.done].filter(([fp]) => !store.isManual(m2, fp)));
     if (!intact) {
         // 原文变了:按段落指纹存本来就安全,只存仍然对得上的段落
         const live = new Set(segment(m2.mes, tags2).units.map(u => u.fp));
-        if (![...res.done.keys()].some(fp => live.has(fp))) {
+        if (![...done.keys()].some(fp => live.has(fp))) {
             status.last = { ts: Date.now(), mesId: task.mesId, kind: 'discarded', missing: 0, msg: '翻译期间这楼的原文变了,译文没有可用的段落' };
             return;
         }
     }
-    const rec = store.writeResults(m2, tags2, res.done, { keepOff: task.mode === 'fill' || task.mode === 'bulk' });
+    // 重翻没成的段落不在 done 里,writeResults 只盖 done 里有的:旧译文原样留着
+    const rec = store.writeResults(m2, tags2, done, { keepOff });
+    if (task.overwriteManual) store.clearManual(m2, done.keys());
+    task.written = new Set([...done.keys()].filter(fp => typeof rec.segs[fp] === 'string'));
     store.renderDisplay(m2, tags2);
     redraw(ctx2, task.mesId);
     scheduleSave();
+    const kept = task.redo ? new Set(units.map(u => u.fp).filter(fp => !done.has(fp))).size : 0;
+    const keptMsg = kept ? `有 ${kept} 段没重翻成,旧译文保留` : '';
     const kind = res.error ? 'error' : (rec.missing ? 'partial' : 'ok');
-    status.last = { ts: Date.now(), mesId: task.mesId, kind, missing: rec.missing, msg: res.error || '', requests: res.requests };
+    status.last = { ts: Date.now(), mesId: task.mesId, kind, missing: rec.missing, msg: res.error || keptMsg, requests: res.requests };
     if (res.error) pushNotice(`第 ${task.mesId + 1} 楼翻译失败:${res.error}`);
+    else if (kept) pushNotice(`第 ${task.mesId + 1} 楼${keptMsg}`);
     // 成批补翻时调用本身失败(网络、鉴权、额度):后面的多半也一样,别一楼一楼撞下去
     if (res.error && task.mode === 'bulk') {
         const dropped = cancelQueued('bulk');
@@ -354,11 +396,72 @@ export function translateAllMissing(ctx) {
 
 /** 撤掉还在排队的任务(正在翻的那一楼照常翻完)。mode 给了就只撤这一类。返回撤掉的数量。 */
 export function cancelQueued(mode) {
-    const before = queue.length;
-    for (let i = queue.length - 1; i >= 0; i--) if (!mode || queue[i].mode === mode) queue.splice(i, 1);
-    status.queued = queue.length;
+    const n = dropQueued(t => !mode || t.mode === mode);
     emitChange();
-    return before - queue.length;
+    return n;
+}
+
+// ── 重翻与手改 ──
+
+/** 整楼重翻会动哪些段落:fps = 没手改过的段落(去重),manual = 手改过、会保留的段数。没有译文的楼两样都是空。 */
+export function redoPlan(ctx, mesId) {
+    const m = ctx.chat?.[mesId];
+    if (!m || !store.hasTranslation(m)) return { fps: [], manual: 0 };
+    const all = [...new Set(segment(m.mes, tagsForFloor(ctx, m)).units.map(u => u.fp))];
+    const fps = all.filter(fp => !store.isManual(m, fp));
+    return { fps, manual: all.length - fps.length };
+}
+
+/** 重翻一楼里没手改过的全部段落,新译文盖掉旧的;没翻成的段落旧译文保留。返回是否入队。 */
+export function retranslateFloor(ctx, mesId) {
+    if (!getSettings(ctx).enabled) { pushNotice('Parallax 已关闭'); return false; }
+    const { fps } = redoPlan(ctx, mesId);
+    if (!fps.length) return false;
+    return enqueue(ctx, mesId, 'redo', { redo: new Set(fps) });
+}
+
+/** 只重翻一段(手改过的也照翻,成功后清掉手改标记)。返回 Promise<boolean>:这一段有没有换上新译文。 */
+export function retranslateSeg(ctx, mesId, fp) {
+    return new Promise((resolve) => {
+        if (!getSettings(ctx).enabled) { pushNotice('Parallax 已关闭'); resolve(false); return; }
+        const queued = enqueue(ctx, mesId, 'redo', { redo: new Set([fp]), overwriteManual: true, onDone: (written) => resolve(written.has(fp)) });
+        if (!queued) resolve(false);
+    });
+}
+
+/** 保存一段手改的译文(文字没变就什么都不做)。返回有没有写入。 */
+export function saveManualSeg(ctx, mesId, fp, text) {
+    const m = ctx.chat?.[mesId];
+    if (!m) return false;
+    store.reconcile(m, presetTags(ctx));
+    const tags = store.tagsFor(m, presetTags(ctx));
+    if (!store.saveManual(m, tags, fp, text)) return false;
+    store.renderDisplay(m, tags);
+    redraw(ctx, mesId);
+    scheduleSave();
+    emitChange();
+    return true;
+}
+
+/** 有译文但正在看原文的楼:切回译文(进入按段编辑态之前用)。已经在显示译文就什么都不做。 */
+export function showTranslation(ctx, mesId) {
+    const m = ctx.chat?.[mesId];
+    if (!m || !store.getRecord(m)?.off) return;
+    store.setOff(m, false, presetTags(ctx));
+    redraw(ctx, mesId);
+    scheduleSave();
+}
+
+/** 无条件把一楼按当前数据重画一遍(按段编辑态结束后用:期间被推迟的重画都在这里补上)。 */
+export function repaintFloor(ctx, mesId) {
+    const m = ctx.chat?.[mesId];
+    if (!m) return;
+    if (store.getRecord(m)) {
+        const reconciled = store.reconcile(m, presetTags(ctx));
+        const { changed } = store.renderDisplay(m, presetTags(ctx));
+        if (changed || reconciled) scheduleSave();
+    }
+    redraw(ctx, mesId);
 }
 
 /** 每楼按钮:译文在显示 → 看原文;有译文在看原文 → 切回译文;没有译文 → 翻译。 */
@@ -392,8 +495,7 @@ export function floorState(ctx, mesId) {
 /** 清除本聊天全部译文:作废在途任务、清空队列、删记录、重画。 */
 export function clearChatTranslations(ctx) {
     epoch++;
-    queue.length = 0;
-    status.queued = 0;
+    dropQueued(() => true);
     const touched = store.clearChat(ctx.chat);
     for (const i of touched) redraw(ctx, i);
     scheduleSave();
@@ -466,8 +568,7 @@ export function onMessageDeleted() {
 
 export function onChatChanged() {
     epoch++;
-    queue.length = 0;
-    status.queued = 0;
+    dropQueued(() => true);
     status.skip = null;
     reasons.clear();
     gen.type = null; gen.stopped = false;

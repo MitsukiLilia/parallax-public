@@ -543,3 +543,329 @@ test('设置:旧默认每批 20000 跟到新默认 80000,自己改过的数值�
     assert.equal(s.batchChars, 20000);
     assert.equal(s.v, 3);
 });
+
+// ── 残留检查的三种取值 ──
+
+test('判定:残留检查 ja / en / none 三种取值,none 真的不查残留', () => {
+    const src = '角色甲は窓を開けて、湿った空気を吸い込んだ。';
+    const kanaLeft = '角色甲打开窗,吸了一口潮湿的空气だった。';
+    const enLeft = '角色甲打开窗,then breathed in the damp night air.';
+    assert.equal(judge(src, kanaLeft, 'ja'), 'kana');
+    assert.equal(judge(src, enLeft, 'ja'), null);
+    assert.equal(judge(src, kanaLeft, 'en'), null);
+    assert.equal(judge(src, enLeft, 'en'), 'kana');
+    // none:假名、成句的英文留着都不算没翻成(不能落到假名检查上)
+    assert.equal(judge(src, kanaLeft, 'none'), null);
+    assert.equal(judge(src, enLeft, 'none'), null);
+    assert.equal(judge('「うん」', '「うん」', 'none'), null); // 短文本原样返回:接受
+    // none 之下另外四条照查
+    assert.equal(judge(src, undefined, 'none'), 'missing');
+    assert.equal(judge(src, '  ', 'none'), 'empty');
+    assert.equal(judge(src, src, 'none'), 'same');
+    assert.equal(judge('彼は⟦1⟧笑った', '他笑了', 'none'), 'placeholder');
+    // 不认识的取值仍按假名查
+    assert.equal(judge(src, kanaLeft, 'xx'), 'kana');
+});
+
+test('判定:translateUnits 的 lang 传 none 时带假名的译文照收', async () => {
+    const units = [{ fp: 'a', masked: '角色甲は窓を開けて、湿った空気を吸い込んだ。', tokens: [] }];
+    const call = async () => '[[1]]\n角色甲打开窗,吸了一口潮湿的空气だった。';
+    assert.equal((await translateUnits(units, { call, lang: 'ja' })).done.size, 0);
+    const res = await translateUnits(units, { call, lang: 'none' });
+    assert.equal(res.done.size, 1);
+    assert.equal(res.requests, 1);
+});
+
+// ── 语言解析 ──
+
+import { findLang, resolveLang, SOURCE_LANGS } from '../core/prompts.js';
+import { getSettings as readSettings, effectiveLang, setPresetLang, newLangId } from '../core/settings.js';
+
+const langCtx = (parallax, preset = '预设甲') => ({
+    extensionSettings: { parallax },
+    getPresetManager: () => ({ getSelectedPresetName: () => preset }),
+});
+
+test('语言:内置、带 base 的自定义、无 base 的自定义、id 不存在', () => {
+    const s = { langs: [
+        { id: 'c1', label: '日语·口语', prompt: '译法一', base: 'ja' },
+        { id: 'c2', label: '英语·书面', prompt: '译法二', base: 'en' },
+        { id: 'c3', label: '别的语言', prompt: '译法三', base: null },
+    ] };
+    const ja = resolveLang(s, 'ja');
+    assert.deepEqual([ja.id, ja.label, ja.residue, ja.builtin], ['ja', '日语', 'ja', true]);
+    assert.equal(ja.prompt, DEFAULT_PROMPT);
+    const en = resolveLang(s, 'en');
+    assert.deepEqual([en.id, en.residue, en.builtin], ['en', 'en', true]);
+    assert.notEqual(en.prompt, DEFAULT_PROMPT);
+    // 带 base:译法用自己的,残留检查和译名表提示跟 base 走
+    const c1 = resolveLang(s, 'c1');
+    assert.deepEqual([c1.id, c1.label, c1.prompt, c1.residue, c1.builtin], ['c1', '日语·口语', '译法一', 'ja', false]);
+    assert.equal(c1.glossaryHint, ja.glossaryHint);
+    const c2 = resolveLang(s, 'c2');
+    assert.equal(c2.residue, 'en');
+    assert.equal(c2.glossaryHint, en.glossaryHint);
+    // 无 base:不查残留,提示是通用的那一句
+    const c3 = resolveLang(s, 'c3');
+    assert.deepEqual([c3.prompt, c3.residue, c3.builtin], ['译法三', 'none', false]);
+    assert.ok(c3.glossaryHint && c3.glossaryHint !== ja.glossaryHint && c3.glossaryHint !== en.glossaryHint);
+    // id 不存在(被删了):回退到日语;findLang 如实返回 null
+    assert.equal(findLang(s, 'gone'), null);
+    assert.equal(resolveLang(s, 'gone').id, 'ja');
+    assert.equal(resolveLang({}, undefined).id, 'ja');
+    assert.deepEqual(SOURCE_LANGS.map(l => l.id), ['ja', 'en']);
+});
+
+test('语言:设置归一化丢掉格式不对的项,新 id 不与内置和已有的冲突', () => {
+    const s = readSettings(langCtx({ langs: [
+        { id: 'c1', label: '可用', prompt: '译法', base: 'en' },
+        { id: 'c2', label: '  ', prompt: '译法', base: null },      // 名字为空
+        { id: 'c3', label: '没写译法', prompt: '', base: null },     // 译法为空
+        { id: 'ja', label: '冒充内置', prompt: '译法', base: null }, // 与内置冲突
+        { id: 'c1', label: '重复 id', prompt: '译法', base: null },
+        { id: 'c4', label: '奇怪的 base', prompt: '译法', base: 'xx' },
+        'not-an-object', null,
+    ] }));
+    assert.deepEqual(s.langs.map(l => [l.id, l.label, l.base]), [['c1', '可用', 'en'], ['c4', '奇怪的 base', null]]);
+    assert.deepEqual(readSettings(langCtx({})).langs, []);
+    const id = newLangId(s);
+    assert.ok(id && id !== 'ja' && id !== 'en' && !s.langs.some(l => l.id === id));
+});
+
+test('语言:预设记的覆盖全局;预设没记、或记的语言已被删,用全局的', () => {
+    const base = () => ({
+        sourceLang: 'en',
+        langs: [{ id: 'c1', label: '自定义', prompt: '译法', base: null }],
+        presets: { '预设甲': { tags: ['content'], lang: 'c1' }, '预设乙': { tags: ['content'] }, '预设丙': { lang: 'gone' } },
+    });
+    assert.equal(effectiveLang(langCtx(base(), '预设甲')).id, 'c1');
+    assert.equal(effectiveLang(langCtx(base(), '预设甲')).residue, 'none');
+    assert.equal(effectiveLang(langCtx(base(), '预设乙')).id, 'en'); // 升级上来的用户:没记过,沿用原来的全局值
+    assert.equal(effectiveLang(langCtx(base(), '预设丙')).id, 'en'); // 记的那个被删了
+    assert.equal(effectiveLang(langCtx(base(), '没见过的预设')).id, 'en');
+    // 写入时保留这个预设的其他字段;全局值不动
+    const ctx = langCtx(base(), '预设乙');
+    const s = readSettings(ctx);
+    setPresetLang(ctx, s, 'ja');
+    assert.deepEqual(s.presets['预设乙'], { tags: ['content'], lang: 'ja' });
+    assert.equal(s.sourceLang, 'en');
+    assert.equal(effectiveLang(ctx).id, 'ja');
+    // 没有预设名:记在空名下
+    const bare = langCtx(base(), '');
+    setPresetLang(bare, readSettings(bare), 'c1');
+    assert.equal(effectiveLang(bare).id, 'c1');
+});
+
+// ── 手改的段落 ──
+
+import { saveManual, clearManual, isManual } from '../core/store.js';
+
+const MANUAL_MES = '<content>\n一段目の文章です。\n\n二段目の文章です。\n\n三段目の文章です。\n</content>';
+function manualMsg() {
+    const tags = ['content'];
+    const msg = { mes: MANUAL_MES, extra: {} };
+    const units = segment(MANUAL_MES, tags).units;
+    writeResults(msg, tags, new Map(units.map((u, i) => [u.fp, `机翻${i + 1}`])));
+    return { msg, tags, units };
+}
+
+test('手改:写入并标记;文字没变不算手改;空文字、不存在的段落不接受', () => {
+    const { msg, tags, units } = manualMsg();
+    assert.equal(getRecord(msg).manual, undefined); // 没有手改段时不带这个字段
+    assert.equal(getRecord(msg).v, 1);
+    assert.equal(saveManual(msg, tags, units[1].fp, '  手改的第二段  '), true);
+    assert.equal(getRecord(msg).segs[units[1].fp], '手改的第二段');
+    assert.equal(isManual(msg, units[1].fp), true);
+    assert.equal(isManual(msg, units[0].fp), false);
+    assert.equal(getRecord(msg).v, 1);
+    // 文字没变(只差首尾空白):什么都不改
+    assert.equal(saveManual(msg, tags, units[0].fp, ' 机翻1\n'), false);
+    assert.equal(isManual(msg, units[0].fp), false);
+    assert.equal(getRecord(msg).segs[units[0].fp], '机翻1');
+    assert.equal(saveManual(msg, tags, units[0].fp, '   '), false);
+    assert.equal(getRecord(msg).segs[units[0].fp], '机翻1');
+    assert.equal(saveManual(msg, tags, 'no-such-fp', '文字'), false);
+    assert.equal(saveManual({ mes: MANUAL_MES, extra: {} }, tags, units[0].fp, '文字'), false); // 没有记录的楼
+    // 显示跟着手改走
+    renderDisplay(msg);
+    assert.ok(msg.extra.display_text.includes('手改的第二段') && msg.extra.display_text.includes('机翻3'));
+    // 给还没有译文的段落手写一段:缺段数跟着减
+    const part = { mes: MANUAL_MES, extra: {} };
+    writeResults(part, tags, new Map([[units[0].fp, '机翻1']]));
+    assert.equal(getRecord(part).missing, 2);
+    assert.equal(saveManual(part, tags, units[2].fp, '手写的第三段'), true);
+    assert.equal(getRecord(part).missing, 1);
+});
+
+test('手改:普通写入保留标记;原文那一段变了就连译文带标记一起清;clearManual 只清标记', () => {
+    const { msg, tags, units } = manualMsg();
+    saveManual(msg, tags, units[0].fp, '手改一');
+    saveManual(msg, tags, units[1].fp, '手改二');
+    // 普通写入(补译、重建):标记不动
+    writeResults(msg, tags, new Map([[units[2].fp, '新机翻3']]));
+    assert.deepEqual(getRecord(msg).manual, { [units[0].fp]: true, [units[1].fp]: true });
+    assert.equal(getRecord(msg).segs[units[0].fp], '手改一');
+    assert.equal(getRecord(msg).segs[units[2].fp], '新机翻3');
+    // 第二段的原文被改:那一段的旧译文和标记一起清掉,别的段落不受影响
+    msg.mes = MANUAL_MES.replace('二段目の文章です。', '二段目を書き直した。');
+    assert.equal(reconcile(msg, tags), true);
+    const rec = getRecord(msg);
+    assert.deepEqual(rec.manual, { [units[0].fp]: true });
+    assert.equal(rec.segs[units[1].fp], undefined);
+    assert.equal(rec.missing, 1);
+    assert.equal(missingUnits(msg, tags).length, 1);
+    // clearManual:只清标记,译文留着;清空后字段也拿掉
+    assert.equal(clearManual(msg, [units[0].fp]), true);
+    assert.equal(getRecord(msg).manual, undefined);
+    assert.equal(getRecord(msg).segs[units[0].fp], '手改一');
+    assert.equal(clearManual(msg, [units[0].fp]), false);
+});
+
+// ── 重翻(门闸 + 假模型) ──
+
+import * as gate from '../core/gate.js';
+
+function gateWorld(parallax = {}) {
+    const world = { chat: [], chatId: 'chat-redo', calls: [], reply: (items) => reply(items), preset: '预设甲' };
+    const ctx = () => ({
+        chat: world.chat, chatId: world.chatId, characterId: undefined, characters: [], groupId: null,
+        extensionSettings: world.settings,
+        getCurrentChatId: () => world.chatId,
+        getPresetManager: () => ({ getSelectedPresetName: () => world.preset }),
+        saveMetadataDebounced() {}, saveSettingsDebounced() {},
+    });
+    world.settings = { parallax: { presets: { '预设甲': { tags: ['content'] } }, ...parallax } };
+    gate.configure({
+        getCtx: ctx, redraw: null, afterNotify: null, renderedIds: null,
+        call: async (c, system, user) => {
+            world.calls.push({ system, user });
+            if (world.fail) throw new Error(world.fail);
+            return world.reply(parseUser(user));
+        },
+    });
+    gate.onChatChanged(); // 作废上一个测试留下的队列
+    world.ctx = ctx;
+    return world;
+}
+
+test('重翻整楼:只发没手改的段落,新译文盖掉旧的,手改段和标记保留', async () => {
+    const w = gateWorld();
+    const { msg, tags, units } = manualMsg();
+    w.chat.push(msg);
+    saveManual(msg, tags, units[1].fp, '手改的第二段');
+    assert.deepEqual(gate.redoPlan(w.ctx(), 0), { fps: [units[0].fp, units[2].fp], manual: 1 });
+    assert.equal(gate.retranslateFloor(w.ctx(), 0), true);
+    await gate.whenIdle();
+    assert.equal(w.calls.length, 1);
+    assert.deepEqual(parseUser(w.calls[0].user).map(i => i.text), ['一段目の文章です。', '三段目の文章です。']);
+    const rec = getRecord(msg);
+    assert.equal(rec.segs[units[0].fp], fakeZh('一段目の文章です。'));
+    assert.equal(rec.segs[units[2].fp], fakeZh('三段目の文章です。'));
+    assert.equal(rec.segs[units[1].fp], '手改的第二段');
+    assert.deepEqual(rec.manual, { [units[1].fp]: true });
+    assert.equal(rec.missing, 0);
+    // 全是手改段:没有可重翻的,不入队、不发请求
+    saveManual(msg, tags, units[0].fp, '手改一');
+    saveManual(msg, tags, units[2].fp, '手改三');
+    assert.deepEqual(gate.redoPlan(w.ctx(), 0), { fps: [], manual: 3 });
+    assert.equal(gate.retranslateFloor(w.ctx(), 0), false);
+    await gate.whenIdle();
+    assert.equal(w.calls.length, 1);
+});
+
+test('重翻整楼:调用失败、或模型漏段时,旧译文保留', async () => {
+    const w = gateWorld();
+    const { msg, units } = manualMsg();
+    w.chat.push(msg);
+    w.fail = 'HTTP 500';
+    assert.equal(gate.retranslateFloor(w.ctx(), 0), true);
+    await gate.whenIdle();
+    assert.equal(w.calls.length, 1);
+    assert.deepEqual(units.map(u => getRecord(msg).segs[u.fp]), ['机翻1', '机翻2', '机翻3']);
+    assert.equal(getRecord(msg).missing, 0);
+    // 模型始终漏掉第二段:翻成的两段换新,漏掉的那一段旧译文还在
+    w.fail = null;
+    w.reply = (items) => reply(items.filter(it => !it.text.includes('二段目')));
+    assert.equal(gate.retranslateFloor(w.ctx(), 0), true);
+    await gate.whenIdle();
+    const rec = getRecord(msg);
+    assert.equal(rec.segs[units[0].fp], fakeZh('一段目の文章です。'));
+    assert.equal(rec.segs[units[1].fp], '机翻2');
+    assert.equal(rec.segs[units[2].fp], fakeZh('三段目の文章です。'));
+    assert.equal(rec.missing, 0);
+});
+
+test('重翻此段:只发这一段,成功后清手改标记;失败时译文和标记都不动', async () => {
+    const w = gateWorld();
+    const { msg, tags, units } = manualMsg();
+    w.chat.push(msg);
+    saveManual(msg, tags, units[1].fp, '手改的第二段');
+    saveManual(msg, tags, units[2].fp, '手改的第三段');
+    w.fail = 'HTTP 500';
+    assert.equal(await gate.retranslateSeg(w.ctx(), 0, units[1].fp), false);
+    assert.equal(getRecord(msg).segs[units[1].fp], '手改的第二段');
+    assert.equal(isManual(msg, units[1].fp), true);
+    w.fail = null;
+    w.calls.length = 0;
+    assert.equal(await gate.retranslateSeg(w.ctx(), 0, units[1].fp), true);
+    assert.equal(w.calls.length, 1);
+    assert.deepEqual(parseUser(w.calls[0].user).map(i => i.text), ['二段目の文章です。']);
+    const rec = getRecord(msg);
+    assert.equal(rec.segs[units[1].fp], fakeZh('二段目の文章です。'));
+    assert.deepEqual(rec.manual, { [units[2].fp]: true }); // 别的段落的标记不受影响
+    assert.equal(rec.segs[units[0].fp], '机翻1');
+    assert.equal(rec.segs[units[2].fp], '手改的第三段');
+    await gate.whenIdle();
+});
+
+test('重翻:不被同一楼的普通任务吞掉,反之亦然;翻译期间手改的段落不被盖掉', async () => {
+    const w = gateWorld();
+    const tags = ['content'];
+    const msg = { mes: MANUAL_MES, extra: {} };
+    const units = segment(MANUAL_MES, tags).units;
+    writeResults(msg, tags, new Map([[units[0].fp, '机翻1']])); // 第二、三段缺
+    w.chat.push(msg);
+    let release;
+    const hold = new Promise(r => { release = r; });
+    const plain = w.reply;
+    w.reply = async (items) => { await hold; return plain(items); };
+    assert.equal(gate.enqueue(w.ctx(), 0, 'fill'), true);          // 普通任务(在跑)
+    assert.equal(gate.retranslateFloor(w.ctx(), 0), true);         // 同一楼的重翻:照样入队
+    assert.equal(gate.enqueue(w.ctx(), 0, 'manual'), false);       // 同键的普通任务:去重
+    assert.equal(gate.retranslateFloor(w.ctx(), 0), false);        // 同一组段落的重翻:去重
+    const one = gate.retranslateSeg(w.ctx(), 0, units[0].fp);      // 段落不同的重翻:另算
+    // 普通任务还在等模型时,用户给缺的第三段手写了译文
+    await new Promise(r => setTimeout(r, 5));
+    assert.equal(gate.saveManualSeg(w.ctx(), 0, units[2].fp, '手写的第三段'), true);
+    release();
+    assert.equal(await one, true);
+    await gate.whenIdle();
+    const sent = w.calls.map(c => parseUser(c.user).map(i => i.text.slice(0, 3)));
+    // 普通任务发缺的两段;整楼重翻这时第三段已是手改,只发前两段;最后是单段重翻
+    assert.deepEqual(sent, [['二段目', '三段目'], ['一段目', '二段目'], ['一段目']]);
+    const rec = getRecord(msg);
+    assert.equal(rec.segs[units[2].fp], '手写的第三段');
+    assert.deepEqual(rec.manual, { [units[2].fp]: true });
+    assert.equal(rec.missing, 0);
+});
+
+test('重翻:语言在任务开始时按「当前预设 → 全局」取,残留检查跟着走', async () => {
+    const w = gateWorld({
+        sourceLang: 'ja',
+        langs: [{ id: 'c1', label: '自定义', prompt: '自定义的译法正文', base: null }],
+        presets: { '预设甲': { tags: ['content'], lang: 'c1' }, '预设乙': { tags: ['content'] } },
+    });
+    const mk = () => ({ mes: '<content>一段目の文章です。</content>', extra: {} });
+    w.chat.push(mk(), mk());
+    w.reply = (items) => items.map(it => `[[${it.n}]]\n译文里留着かな`).join('\n');
+    gate.enqueue(w.ctx(), 0, 'manual');
+    await gate.whenIdle();
+    assert.ok(w.calls[0].system.startsWith('自定义的译法正文'));
+    assert.equal(getRecord(w.chat[0]).missing, 0); // 无 base:不查残留,带假名的译文照收
+    w.preset = '预设乙';                           // 这个预设没记:用全局的日语
+    w.calls.length = 0;
+    gate.enqueue(w.ctx(), 1, 'manual');
+    await gate.whenIdle();
+    assert.ok(w.calls[0].system.startsWith(DEFAULT_PROMPT));
+    assert.equal(getRecord(w.chat[1])?.missing, 1); // 日语线:带假名 = 没翻成
+});

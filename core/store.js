@@ -1,9 +1,11 @@
 // 每楼译文存取与指纹。记录在 message.extra.parallax:
-//   { v: 1, src, segs: { <段落指纹>: <译文> }, missing, at, off, tags }
+//   { v: 1, src, segs: { <段落指纹>: <译文> }, missing, at, off, tags, manual?: { <段落指纹>: true } }
+// manual 记哪些段落的译文是用户手改的(重翻整楼时保留)。可选字段:旧记录没有它 = 没有手改段,所以记录版本不用升。
 // 译文按段落指纹存,不按序号:改了一段只有那一段要重翻;新 swipe 继承来的旧记录也只会命中「文字完全相同」的段落。
 // 显示全文随时可以从 mes + segs 重新装回,不花钱。
 
 import { assemble, hash, segment } from './segment.js';
+import { tidyTranslation } from './translate.js';
 
 export const RECORD_VERSION = 1;
 
@@ -45,7 +47,7 @@ function liveFps(message, tags) {
 
 /**
  * 写入:把新译文并进记录,顺手清掉对不上当前原文任何段落的旧条目,重算缺段数。
- * results: Map<fp, text> 或普通对象。只收当前原文里确实存在的段落。
+ * results: Map<fp, text> 或普通对象。只收当前原文里确实存在的段落;同一段已有译文的会被新的盖掉。
  * 返回写入后的记录。
  */
 export function writeResults(message, tags, results, { keepOff = false } = {}) {
@@ -57,6 +59,9 @@ export function writeResults(message, tags, results, { keepOff = false } = {}) {
     const entries = results instanceof Map ? [...results] : Object.entries(results || {});
     for (const [fp, t] of entries) if (live.has(fp) && typeof t === 'string' && t) segs[fp] = t;
     const missing = [...live].filter(fp => !(fp in segs)).length;
+    // 手改标记和 segs 同一个规矩:那一段的译文还在就留着,原文那一段没了就一起清掉。这里只保留,不新增。
+    const manual = {};
+    for (const [fp, on] of Object.entries(manualOf(old))) if (on === true && fp in segs) manual[fp] = true;
     const rec = {
         v: RECORD_VERSION,
         src: srcFingerprint(message.mes),
@@ -66,8 +71,44 @@ export function writeResults(message, tags, results, { keepOff = false } = {}) {
         off: keepOff ? !!old?.off : false,
         tags: [...(tags || [])],
     };
+    if (Object.keys(manual).length) rec.manual = manual;
     message.extra.parallax = rec;
     return rec;
+}
+
+// ── 手改的段落 ──
+
+const manualOf = (rec) => (isObj(rec?.manual) ? rec.manual : {});
+
+/** 这一段的译文是不是用户手改的。 */
+export const isManual = (message, fp) => manualOf(getRecord(message))[fp] === true;
+
+/**
+ * 保存一段手改的译文。text 是已还原占位符的文字(和 segs 里存的一样)。
+ * 收拾后(去首尾空白、段内空行压成换行,和模型译文同一个规矩)与现有译文不同才写入并标成手改,返回 true;
+ * 文字没变、是空的、这一楼没有记录、或这一段已不在当前原文里:什么都不改,返回 false。
+ */
+export function saveManual(message, tags, fp, text) {
+    const rec = getRecord(message);
+    const t = tidyTranslation(text);
+    if (!rec || !t || rec.segs[fp] === t) return false;
+    const live = liveFps(message, tags);
+    if (!live.has(fp)) return false;
+    rec.segs[fp] = t;
+    rec.manual = { ...manualOf(rec), [fp]: true };
+    rec.missing = [...live].filter(f => typeof rec.segs[f] !== 'string').length;
+    rec.at = Date.now();
+    return true;
+}
+
+/** 清掉这些段落的手改标记(译文不动)。返回有没有清掉什么。 */
+export function clearManual(message, fps) {
+    const rec = getRecord(message);
+    if (!isObj(rec?.manual)) return false;
+    let changed = false;
+    for (const fp of fps || []) if (fp in rec.manual) { delete rec.manual[fp]; changed = true; }
+    if (!Object.keys(rec.manual).length) delete rec.manual;
+    return changed;
 }
 
 /**

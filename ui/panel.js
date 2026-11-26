@@ -1,10 +1,10 @@
 // 面板:Shadow DOM 隔离,手机优先(宽 ≤ 480 全屏,桌面居中浮窗)。三页:首页(含导出译文) / 译名表 / 设置。
 // 面板关着时不渲染、不订阅;状态变化通过 bus 订阅,开着才重绘(rAF 合并;正在输入时不重绘,免得打断)。
 
-import { getSettings, saveSettings, currentPresetName, presetTags, currentCharacter } from '../core/settings.js';
+import { getSettings, saveSettings, currentPresetName, presetTags, currentCharacter, effectiveLang, setPresetLang, newLangId } from '../core/settings.js';
 import { status, subscribe } from '../core/bus.js';
 import { fetchCustomApiModels } from '../core/llm.js';
-import { SOURCE_LANGS, glossaryHintFor } from '../core/prompts.js';
+import { SOURCE_LANGS, resolveLang } from '../core/prompts.js';
 import { scanPairedTags } from '../core/segment.js';
 import { buildExport } from '../core/export.js';
 import { parseGlossary, serializeGlossary } from '../core/translate.js';
@@ -26,7 +26,8 @@ const TABS = [
 export function createPanel({ getCtx, onChanged }) {
     let host = null, shadow = null, root = null, unsub = null, raf = 0;
     let page = 'home';
-    const ui = { scan: null, models: { loading: false, list: [], error: '' }, confirmClear: false, confirmBulk: false, toast: '' };
+    // langEdit:正在添加或编辑的自定义语言 { id: null(新建) | <id>, label, prompt, base };没开编辑区时是 null
+    const ui = { scan: null, models: { loading: false, list: [], error: '' }, confirmClear: false, confirmBulk: false, confirmRedo: false, confirmDelLang: false, langEdit: null, toast: '' };
 
     const ctx = () => getCtx();
 
@@ -140,6 +141,12 @@ export function createPanel({ getCtx, onChanged }) {
         return res;
     }
 
+    /** 「重翻最新一楼」的确认句:M = 没手改过、会重翻的段数,K = 手改过、会保留的段数。 */
+    function redoAsk(c, k) {
+        const plan = gate.redoPlan(c, k);
+        return `将重新翻译第 ${k + 1} 楼未手改的 ${plan.fps.length} 段${plan.manual ? `（手改过的 ${plan.manual} 段保留）` : ''}。`;
+    }
+
     function homePage(c, s) {
         const k = gate.latestAiFloor(c);
         const st = k >= 0 ? gate.floorState(c, k) : null;
@@ -159,7 +166,9 @@ export function createPanel({ getCtx, onChanged }) {
                 ${btn('translate-latest', I.ICON_PLAY, '翻译最新一楼', { disabled: k < 0 || !s.enabled || st?.busy, kind: 'primary' })}
                 ${btn('fill-latest', I.ICON_PATCH, st?.missing && st.has ? `补译缺的 ${st.missing} 段` : '补译缺的段落', { disabled: !(st?.has && st.missing) || st.busy || !s.enabled })}
                 ${btn('toggle-latest', I.ICON_EYE, st?.has && !st.shown ? '显示译文' : '显示原文', { disabled: !st?.has })}
+                ${btn('redo-latest', I.ICON_REFRESH, '重翻最新一楼', { disabled: !st?.has || !s.enabled || st.busy })}
             </div>
+            ${ui.confirmRedo && st?.has ? `<p class="px-hint" data-role="redo-ask">${esc(redoAsk(c, k))}再点一次「重翻最新一楼」确认。</p>` : ''}
         </section>
         ${tagsBlock(c, s)}
         ${exportBlock(c, s)}`;
@@ -189,7 +198,7 @@ export function createPanel({ getCtx, onChanged }) {
         const ch = currentCharacter(c);
         return `<section class="px-card">
             <p class="px-hint">表里有的照表翻译,表里没有的由模型自己判断。</p>
-            <p class="px-hint">${esc(glossaryHintFor(s.sourceLang))}每次只带上本批文字里出现过的条目。</p>
+            <p class="px-hint">${esc(effectiveLang(c, s).glossaryHint)}每次只带上本批文字里出现过的条目。</p>
         </section>
         <section class="px-card">
             <h3 class="px-h3">通用</h3>
@@ -216,17 +225,46 @@ export function createPanel({ getCtx, onChanged }) {
         root.querySelector(`[data-gloss-src="${kind}"]`)?.focus();
     }
 
+    /** 添加 / 编辑自定义语言的编辑区。文字跟着 ui.langEdit 走(输入时同步),所以面板重画不会冲掉没保存的内容。 */
+    function langEditor() {
+        const e = ui.langEdit;
+        return `<div class="px-lang-edit" data-role="lang-edit">
+            <label class="px-field"><span class="px-label">名字</span>
+                <input class="px-input" type="text" data-lang-field="label" value="${esc(e.label)}" spellcheck="false"></label>
+            <label class="px-field"><span class="px-label">从内置复制</span>
+                <select class="px-input" data-lang-copy>
+                    <option value="" ${e.base ? '' : 'selected'}>不复制(从零写)</option>
+                    ${SOURCE_LANGS.map(l => `<option value="${esc(l.id)}" ${l.id === e.base ? 'selected' : ''}>${esc(l.label)}</option>`).join('')}
+                </select></label>
+            <label class="px-field"><span class="px-label">译法</span>
+                <span class="px-hint">只写怎么译（文风、称呼、语气等）。不要写输出格式、段落编号规则或译名表，这些由插件自动拼在后面。</span>
+                <textarea class="px-input px-area px-area-tall" data-lang-field="prompt" spellcheck="false">${esc(e.prompt)}</textarea></label>
+            <div class="px-btn-row">
+                ${btn('lang-save', I.ICON_PATCH, '保存', { kind: 'primary' })}
+                ${btn('lang-cancel', I.ICON_CLOSE, '取消')}
+            </div>
+        </div>`;
+    }
+
     function settingsPage(c, s) {
         const profiles = c.ConnectionManagerRequestService?.getSupportedProfiles?.() || [];
         const ca = s.customApi;
         const models = ui.models;
         const opts = [['', '跟随酒馆当前连接'], ...profiles.map(p => [p.id, p.name])];
         const modelOpts = models.list.includes(ca.model) || !ca.model ? models.list : [ca.model, ...models.list];
+        const lang = effectiveLang(c, s);
+        const langOpts = [...SOURCE_LANGS, ...s.langs];
         return `<section class="px-card">
             <h3 class="px-h3">翻译</h3>
             <label class="px-field"><span class="px-label">原文语言</span>
-                <select class="px-input" data-set="sourceLang">${SOURCE_LANGS.map(l => `<option value="${esc(l.id)}" ${l.id === s.sourceLang ? 'selected' : ''}>${esc(l.label)}</option>`).join('')}</select>
-                <span class="px-hint">译成简体中文。译法是内置的,按原文语言自动选用。</span></label>
+                <select class="px-input" data-set="sourceLang">${langOpts.map(l => `<option value="${esc(l.id)}" ${l.id === lang.id ? 'selected' : ''}>${esc(l.label)}</option>`).join('')}</select>
+                <span class="px-hint">译成简体中文。原文语言按预设各记一份,当前预设:${esc(currentPresetName(c) || '(未取到预设名)')}。日语、英语的译法是内置的;也可以添加自己的语言或译法。</span></label>
+            ${ui.langEdit ? langEditor() : `<div class="px-btn-row">
+                ${btn('lang-add', I.ICON_PATCH, '添加自定义语言 / 译法')}
+                ${lang.builtin ? '' : btn('lang-edit', I.ICON_PEN, '编辑')}
+                ${lang.builtin ? '' : btn('lang-del', I.ICON_TRASH, ui.confirmDelLang ? '再点一次确认删除' : '删除', { kind: 'danger' })}
+            </div>`}
+            <p class="px-hint">从内置复制的译法沿用那种语言的「没翻成」检查;从零新建的只检查漏段、空段和原样返回。</p>
         </section>
         <section class="px-card">
             <h3 class="px-h3">模型连接</h3>
@@ -304,7 +342,7 @@ export function createPanel({ getCtx, onChanged }) {
         const s = getSettings(c);
         switch (action) {
             case 'close': close(); return;
-            case 'tab': page = el.dataset.page; ui.confirmClear = false; ui.confirmBulk = false; render(); return;
+            case 'tab': page = el.dataset.page; ui.confirmClear = false; ui.confirmBulk = false; ui.confirmRedo = false; ui.confirmDelLang = false; render(); return;
             case 'set-enabled': s.enabled = !s.enabled; saveSettings(c); onChanged?.(); render(); return;
             case 'set-auto': s.auto = !s.auto; saveSettings(c); render(); return;
             case 'translate-latest': case 'fill-latest': {
@@ -318,13 +356,68 @@ export function createPanel({ getCtx, onChanged }) {
                 if (k >= 0) gate.toggleFloor(c, k);
                 render(); return;
             }
+            case 'redo-latest': {
+                const k = gate.latestAiFloor(c);
+                if (k < 0) return;
+                // 全是手改段:没有可重翻的,不进确认、不发请求
+                if (!gate.redoPlan(c, k).fps.length) { ui.confirmRedo = false; toast('这一楼的段落都手改过,没有可重翻的段落'); return; }
+                if (!ui.confirmRedo) {
+                    ui.confirmRedo = true; render();
+                    setTimeout(() => { if (ui.confirmRedo) { ui.confirmRedo = false; if (isOpen()) render(); } }, 6000);
+                    return;
+                }
+                ui.confirmRedo = false;
+                if (!gate.retranslateFloor(c, k)) toast(s.enabled ? '这一楼已在翻译队列里' : 'Parallax 已关闭');
+                render(); return;
+            }
+            case 'lang-add': ui.langEdit = { id: null, label: '', prompt: '', base: null }; ui.confirmDelLang = false; render(); return;
+            case 'lang-edit': {
+                const cur = s.langs.find(l => l.id === effectiveLang(c, s).id);
+                if (!cur) return;
+                ui.langEdit = { id: cur.id, label: cur.label, prompt: cur.prompt, base: cur.base };
+                ui.confirmDelLang = false; render(); return;
+            }
+            case 'lang-cancel': ui.langEdit = null; render(); return;
+            case 'lang-save': {
+                const e = ui.langEdit;
+                if (!e) return;
+                const label = e.label.trim(), prompt = e.prompt.trim();
+                if (!label || !prompt) { toast('名字和译法都要填'); return; }
+                const old = e.id && s.langs.find(l => l.id === e.id);
+                if (old) Object.assign(old, { label, prompt, base: e.base });
+                else {
+                    // 新建的直接选给当前预设:刚写完的译法多半就是要用在这里
+                    const id = newLangId(s);
+                    s.langs.push({ id, label, prompt, base: e.base });
+                    setPresetLang(c, s, id);
+                }
+                ui.langEdit = null;
+                saveSettings(c);
+                render(); return;
+            }
+            case 'lang-del': {
+                const cur = effectiveLang(c, s);
+                if (cur.builtin) return;
+                if (!ui.confirmDelLang) {
+                    ui.confirmDelLang = true; render();
+                    setTimeout(() => { if (ui.confirmDelLang) { ui.confirmDelLang = false; if (isOpen()) render(); } }, 4000);
+                    return;
+                }
+                ui.confirmDelLang = false;
+                // 只删这一项:选着它的预设不用逐个改,取语言时找不到就回到全局的那个
+                s.langs = s.langs.filter(l => l.id !== cur.id);
+                saveSettings(c);
+                toast(`已删除「${cur.label}」`);
+                return;
+            }
             case 'scan': {
                 const k = gate.latestAiFloor(c);
                 const name = currentPresetName(c);
                 const tags = k >= 0 ? scanPairedTags(c.chat[k].mes) : [];
                 ui.scan = { preset: name, floor: k, tags };
                 // 这个预设第一次扫描:默认勾上内容字数最多的那个
-                if (!s.presets[name] && tags.length) {
+                // (看的是有没有记过标签,不是有没有这个预设的条目:条目可能只记了原文语言)
+                if (!Array.isArray(s.presets[name]?.tags) && tags.length) {
                     const best = tags.reduce((a, b) => (b.chars > a.chars ? b : a));
                     setTags(c, s, [best.tag]);
                 }
@@ -386,10 +479,24 @@ export function createPanel({ getCtx, onChanged }) {
         addGloss(c, getSettings(c), kind);
     }
 
+    // 自定义语言编辑区:边输入边记进 ui.langEdit
+    function onInput(e) {
+        const f = e.target?.dataset?.langField;
+        if (f && ui.langEdit) ui.langEdit[f] = e.target.value;
+    }
+
     function onChange(e) {
         const c = ctx();
         const s = getSettings(c);
         const t = e.target;
+        if (t.dataset.langField !== undefined) return; // 已由 onInput 记下
+        if (t.dataset.langCopy !== undefined) {
+            if (!ui.langEdit) return;
+            // 选了日语或英语:把那份内置译法填进文本框,并记下是从哪份复制来的;选「不复制」只清掉这个记号,文字不动
+            ui.langEdit.base = t.value || null;
+            if (t.value) ui.langEdit.prompt = resolveLang(s, t.value).prompt;
+            render(); return;
+        }
         if (t.dataset.tag) {
             const cur = presetTags(c, s);
             const k = cur.findIndex(x => x.toLowerCase() === t.dataset.tag.toLowerCase());
@@ -416,7 +523,11 @@ export function createPanel({ getCtx, onChanged }) {
             v = Math.min(100000, Math.max(200, v));
             s.batchChars = v; t.value = v;
         } else if (key === 'sourceLang') {
-            s.sourceLang = t.value;
+            // 改的是当前预设记的那一份;全局的 sourceLang 不动,给没单独记过的预设兜底
+            setPresetLang(c, s, t.value);
+            ui.langEdit = null; ui.confirmDelLang = false;
+            saveSettings(c);
+            render(); return;
         } else if (key === 'profileId') {
             s.profileId = t.value;
         } else return;
@@ -454,6 +565,7 @@ export function createPanel({ getCtx, onChanged }) {
         shadow.appendChild(root);
         root.addEventListener('click', onClick);
         root.addEventListener('change', onChange);
+        root.addEventListener('input', onInput);
         root.addEventListener('keydown', onKeydown);
     }
 
@@ -470,7 +582,7 @@ export function createPanel({ getCtx, onChanged }) {
         host.style.display = 'none';
         unsub?.(); unsub = null;
         cancelAnimationFrame(raf); raf = 0;
-        ui.confirmClear = false; ui.confirmBulk = false;
+        ui.confirmClear = false; ui.confirmBulk = false; ui.confirmRedo = false; ui.confirmDelLang = false;
     }
     function toggle() { isOpen() ? close() : open(); }
     function goto(p) { page = p; if (isOpen()) render(); }
