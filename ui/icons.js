@@ -6,7 +6,9 @@ const S = (inner, extra = '') => `<svg viewBox="0 0 24 24" fill="none" stroke="c
 export const ICON_MENU = S('<rect x="3.5" y="3.5" width="12" height="12" rx="2"/><path d="M8.5 19.5v.5a.5.5 0 0 0 .5.5h10a1.5 1.5 0 0 0 1.5-1.5V9a.5.5 0 0 0-.5-.5h-.5"/><path d="M6.5 7.5h6M6.5 10.5h6M6.5 13.5h3.5"/>');
 // 每楼按钮:左「A」右「文」的简笔
 export const ICON_FLOOR = S('<path d="M3 17 6.5 7l3.5 10M4.3 13.5h4.4"/><path d="M14 8.5h7M17.5 6.5v2M15 11.5c1 2.6 3 4.6 6 5.5M20 11.5c-1 2.6-3 4.6-6 5.5"/>');
-// 每楼的「改译文」按钮:一支斜放的笔
+// 每楼的「改译文」按钮:「文」字加右下一支小笔。和酒馆原生的编辑铅笔要一眼分得开,所以带上切换按钮里的那个「文」
+export const ICON_EDIT_TR = S('<path transform="translate(-11.5 -2.5)" d="M14 8.5h7M17.5 6.5v2M15 11.5c1 2.6 3 4.6 6 5.5M20 11.5c-1 2.6-3 4.6-6 5.5"/><path d="M12.5 20.5l.7-3 6.2-6.2a1.6 1.6 0 0 1 2.3 2.3l-6.2 6.2-3 .7Z"/>');
+// 面板里「编辑」按钮用的笔
 export const ICON_PEN = S('<path d="M4 20l1-4.6L16.4 4a2.1 2.1 0 0 1 3 3L8 18.4 4 20Z"/><path d="M14.4 6l3 3"/>');
 export const ICON_CLOSE = S('<path d="M6 6l12 12M18 6L6 18"/>', 'stroke-width="2"');
 export const ICON_HOME = S('<path d="M4 11.5 12 4l8 7.5"/><path d="M6 10v9.5h4.5v-5h3v5H18V10"/>');

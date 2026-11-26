@@ -5,10 +5,10 @@ import { getSettings } from './core/settings.js';
 import { status, subscribe } from './core/bus.js';
 import { createPanel } from './ui/panel.js';
 import { createSegEdit } from './ui/segedit.js';
-import { ICON_MENU, ICON_FLOOR, ICON_PEN } from './ui/icons.js';
+import { ICON_MENU, ICON_FLOOR, ICON_EDIT_TR } from './ui/icons.js';
 
 // 自报家门:排查「更新了却在跑旧码」时,控制台比对版本号即知真伪。
-export const PARALLAX_VERSION = '0.2.0';
+export const PARALLAX_VERSION = '0.2.1';
 globalThis.__PARALLAX_VERSION = PARALLAX_VERSION;
 console.info(`[Parallax] v${PARALLAX_VERSION} 已加载`);
 
@@ -45,7 +45,7 @@ function makeEditButton() {
     b.className = `mes_button ${EDIT_BTN} parallax-none`;
     b.title = 'Parallax:改译文';
     b.setAttribute('role', 'button');
-    b.innerHTML = ICON_PEN;
+    b.innerHTML = ICON_EDIT_TR;
     return b;
 }
 
