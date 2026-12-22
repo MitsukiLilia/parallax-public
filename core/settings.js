@@ -15,7 +15,7 @@ export const DEFAULT_SETTINGS = {
     presets: {},             // { <预设名>: { tags: [...], exportTags: [...], lang: <语言 id> } }
     glossary: { common: '', chars: {} }, // chars: { <角色卡键>: '...' }
     profileId: '',
-    customApi: { enabled: false, baseUrl: '', apiKey: '', model: '' },
+    customApi: { enabled: false, baseUrl: '', apiKey: '', model: '', noThinking: false },
 };
 
 const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);

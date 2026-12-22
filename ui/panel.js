@@ -280,6 +280,8 @@ export function createPanel({ getCtx, onChanged }) {
                 : `<input class="px-input" type="text" data-capi="model" value="${esc(ca.model)}" placeholder="模型 id,或点下面拉取列表后选" spellcheck="false">`}</label>
             <div class="px-btn-row">${btn('fetch-models', I.ICON_REFRESH, models.loading ? '拉取中……' : '拉取模型列表', { disabled: models.loading })}</div>
             ${models.error ? `<p class="px-hint px-err">${esc(models.error)}</p>` : ''}
+            <div class="px-row"><span class="px-label">关闭思考</span>${switchHtml('set-capi-nothink', ca.noThinking, '关闭思考')}</div>
+            <p class="px-hint">只对独立 API 生效。打开后请求里会带上「不思考」的参数,适合 DeepSeek 这类默认先思考再回答的模型,翻译会快很多;服务商不认这个参数而报错时关掉即可。</p>
         </section>
         <section class="px-card">
             <h3 class="px-h3">分批</h3>
@@ -445,6 +447,7 @@ export function createPanel({ getCtx, onChanged }) {
             }
             case 'bulk-stop': { const n = gate.cancelQueued(); toast(n ? `已撤掉排队的 ${n} 楼,正在翻的那一楼会翻完` : '队列是空的'); return; }
             case 'set-capi': s.customApi.enabled = !s.customApi.enabled; saveSettings(c); render(); return;
+            case 'set-capi-nothink': s.customApi.noThinking = !s.customApi.noThinking; saveSettings(c); render(); return;
             case 'fetch-models': {
                 ui.models = { loading: true, list: ui.models.list, error: '' }; render();
                 try {

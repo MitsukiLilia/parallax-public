@@ -92,6 +92,8 @@ async function callCustomApi(customApi, systemPrompt, userContent, responseLengt
             messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: userContent }],
             max_tokens: responseLength || RESPONSE_BUDGET,
             stream: false,
+            // 关闭思考:DeepSeek 等默认开着思考的服务商认这个字段;没开开关时不带,免得别家不认。
+            ...(customApi.noThinking ? { thinking: { type: 'disabled' } } : {}),
         }),
     });
     if (!res.ok) throw new Error(`独立 API HTTP ${res.status}`);
