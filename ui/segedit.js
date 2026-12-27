@@ -10,7 +10,6 @@
 
 import * as gate from '../core/gate.js';
 import * as store from '../core/store.js';
-import { segment } from '../core/segment.js';
 import { presetTags } from '../core/settings.js';
 import { subscribe, pushNotice } from '../core/bus.js';
 import { tidyTranslation } from '../core/translate.js';
@@ -40,7 +39,7 @@ export function createSegEdit({ getCtx, mesEl, onState }) {
     let st = null;
     let unsub = null;
 
-    const unitsOf = (ctx, m) => segment(m.mes, store.tagsFor(m, presetTags(ctx))).units;
+    const unitsOf = (ctx, m) => store.segFor(m, store.tagsFor(m, presetTags(ctx))).units;
     const segText = (m, fp) => {
         const t = store.getRecord(m)?.segs?.[fp];
         return typeof t === 'string' ? t : null;
@@ -175,7 +174,7 @@ export function createSegEdit({ getCtx, mesEl, onState }) {
     function dirty() {
         if (!st?.open) return false;
         const area = st.box.querySelector('.parallax-seg-open textarea');
-        return !!area && tidyTranslation(area.value) !== (segText(st.m, st.open.fp) ?? '');
+        return !!area && tidyTranslation(area.value) !== tidyTranslation(segText(st.m, st.open.fp));
     }
 
     function openSeg(i) {

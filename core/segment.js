@@ -7,8 +7,12 @@ const NAME = '[\\p{L}_][\\p{L}\\p{N}_.:-]*';
 const TAG_RE = new RegExp(`<\\/?${NAME}(?:\\s[^<>]*)?\\/?>`, 'gu');
 // HTML 注释:未闭合的注释按浏览器的规矩一直吞到末尾。
 const COMMENT_RE = /<!--[\s\S]*?(?:-->|$)/g;
-// 段内要换成占位符的东西:注释优先(注释里可能有长得像标签的文字)。
-const INLINE_RE = new RegExp(`<!--[\\s\\S]*?(?:-->|$)|<\\/?${NAME}(?:\\s[^<>]*)?\\/?>`, 'gu');
+// 整个 <style>…</style> / <script>…</script>:里面是给浏览器看的代码,不是正文。
+const CODE_ELEMENT_RE = /<(style|script)(?:\s[^<>]*)?>[\s\S]*?<\/\1\s*>/gi;
+// 段内要换成占位符的东西:注释优先(注释里可能有长得像标签的文字),样式和脚本连内容一起换,其余按单个标签换。
+const INLINE_RE = new RegExp(`<!--[\\s\\S]*?(?:-->|$)|${CODE_ELEMENT_RE.source}|<\\/?${NAME}(?:\\s[^<>]*)?\\/?>`, 'giu');
+// 围栏行:行首三个以上的反引号(或波浪号)+ 语言标注。同一行后面还有反引号的是行内代码,「~~~歌~~~」这种是装饰,都不算。
+const FENCE_LINE_RE = /^[ \t　]*(`{3,}(?=[^`]*$)|~{3,}(?=[^\s`~]*\s*$))(.*)$/;
 // 空行:一个换行之后,跟着一行或多行「只有空白」的行。下一段第一行的缩进不吞进来,留给段落自己的前导空白。
 const BLANK_LINE_RE = /\r?\n(?:[ \t　\f\v]*\r?\n)+/g;
 const HAS_LETTER_RE = /\p{L}/u;
@@ -42,6 +46,84 @@ export function hash(str) {
 export const paraFingerprint = (core) => hash(String(core).trim());
 
 const lower = (s) => String(s).toLowerCase();
+
+// ── 围栏代码块 ──
+
+// 标注成这些语言的代码块整块不送翻。
+const CODE_LANGS = new Set([
+    'css', 'scss', 'sass', 'less', 'js', 'javascript', 'mjs', 'jsx', 'ts', 'typescript', 'tsx',
+    'python', 'py', 'sh', 'bash', 'shell', 'zsh', 'powershell', 'sql', 'java', 'kotlin',
+    'swift', 'c', 'cpp', 'c++', 'csharp', 'cs', 'go', 'rust', 'ruby', 'php', 'lua', 'perl', 'regex', 'diff',
+]);
+const PAGE_LANGS = new Set(['html', 'htm', 'xhtml', 'vue', 'svelte', 'svg']);
+// yaml、json、xml 这类数据格式也当文字:状态栏常用它们来写,里面的字是给人读的,要照常翻译。
+const TEXT_LANGS = new Set([
+    'text', 'txt', 'plain', 'plaintext', 'md', 'markdown',
+    'yaml', 'yml', 'json', 'jsonc', 'json5', 'xml', 'toml', 'ini',
+]);
+const PAGE_HINT_RE = /<!doctype|<(?:html|head|body|style|script|div|table|section|svg)[\s>]/i;
+const CJK_RE = /[\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Han}]/u;
+// 脚本里的字符串,和字符串里连着 4 个以上单词(多半是给人看的句子)。长度都设了上限:面板里可能塞着几百 KB 的 base64,不设会卡住。
+const STRING_RE = /(["'`])((?:(?!\1)[^\n\\]|\\.){1,400})\1/g;
+const WORDS_RE = /(?:\b[A-Za-z'’]{1,20}[ ,.!?]+){3}[A-Za-z]/;
+
+/** 样式 / 脚本里有没有给人读的字(脚本里写着的台词、样式里 content 的文字)。注释不算。 */
+function codeHasText(name, code) {
+    const c = code.replace(/\/\*[\s\S]*?\*\/|(?<!:)\/\/[^\n]*/g, '');
+    if (lower(name) === 'style') return [...c.matchAll(/content\s*:([^;}]{1,200})/g)].some(m => CJK_RE.test(m[1]));
+    if (CJK_RE.test(c)) return true;
+    for (const m of c.matchAll(STRING_RE)) if (WORDS_RE.test(m[2])) return true;
+    return false;
+}
+
+/** 网页代码里显示在页面上的字(去掉样式、脚本、标题、注释和标签)。 */
+export const pageText = (code) => String(code).replace(COMMENT_RE, '').replace(CODE_ELEMENT_RE, '')
+    .replace(/<title(?:\s[^<>]*)?>[\s\S]*?<\/title\s*>/gi, '').replace(/<!doctype[^>]*>/gi, '').replace(TAG_RE, '').replace(/&#?\w+;/g, ' ');
+
+/**
+ * 代码块装的是什么:'code' 代码 / 'page' 网页 / 'text' 给人读的文字(信、歌词、短信)。
+ * 先认语言标注;没有标注、或标注不认识,才看内容。拿不准的一律当文字:多送一次翻译,好过该翻的没翻。
+ */
+export function blockKind(info, body) {
+    const lang = lower(String(info).trim().split(/[\s{:,]/)[0]);
+    if (CODE_LANGS.has(lang)) return 'code';
+    if (PAGE_LANGS.has(lang)) return 'page';
+    if (TEXT_LANGS.has(lang)) return 'text';
+    if (PAGE_HINT_RE.test(body)) return 'page';
+    const lines = body.split(/\r?\n/).filter(l => l.trim());
+    const codeLines = lines.filter(l => /[;{}]\s*$/.test(l) || /^\s*[})\]]+[;,)]*\s*$/.test(l));
+    return lines.length >= 2 && codeLines.length >= lines.length * 0.6 ? 'code' : 'text';
+}
+
+/**
+ * 找出一段文字里的围栏:成对的是代码块(中间有没有空行都算一块),落单的只有那一行。
+ * 返回 [{ start, end, inner: { start, end } | null, info }],位置相对传进来的文字;落单的 inner 是 null。
+ * skipAt(pos):这个位置的围栏行不算(在注释里)。
+ */
+export function findFences(text, skipAt = () => false) {
+    const lines = [];
+    for (const m of text.matchAll(/[^\n]*(?:\n|$)/g)) {
+        if (!m[0]) continue;
+        const line = m[0].replace(/\r?\n$/, '');
+        const f = line.match(FENCE_LINE_RE);
+        lines.push({ start: m.index, end: m.index + line.length, next: m.index + m[0].length, mark: f?.[1], info: f?.[2].trim() });
+    }
+    const out = [];
+    for (let i = 0; i < lines.length; i++) {
+        const a = lines[i];
+        if (!a.mark || skipAt(a.start)) continue;
+        // 闭围栏:往后第一个同种、不比开围栏短的围栏行。它带着语言标注的话是另一块的开头,说明这一块没收尾
+        const j = lines.findIndex((l, k) => k > i && l.mark?.startsWith(a.mark));
+        if (j < 0 || lines[j].info) {
+            // 落单的波浪线后面跟着字,多半是装饰线,照普通文字处理
+            if (a.mark[0] === '`' || !a.info) out.push({ start: a.start, end: a.end, inner: null, info: a.info });
+            continue;
+        }
+        out.push({ start: a.start, end: lines[j].end, inner: { start: a.next, end: lines[j].start }, info: a.info });
+        i = j;
+    }
+    return out;
+}
 
 /** 原文里所有注释的区间(用于:注释里的标签不算数、注释中间的空行不切段)。 */
 function commentRanges(src) {
@@ -115,7 +197,9 @@ export function classifyParagraph(core) {
     if (!core) return 'blank';
     const noComment = core.replace(COMMENT_RE, '');
     if (!noComment.trim()) return 'comment';
-    if (!HAS_LETTER_RE.test(noComment.replace(TAG_RE, ''))) return 'symbol';
+    const noCode = noComment.replace(CODE_ELEMENT_RE, '');
+    if (!noCode.trim()) return 'code'; // 整段只有 <style> / <script>
+    if (!HAS_LETTER_RE.test(noCode.replace(TAG_RE, ''))) return 'symbol';
     return null;
 }
 
@@ -126,47 +210,109 @@ export function maskInline(core) {
     return { masked, tokens };
 }
 
+// 网页里要换成占位符的东西,比段内多两样:doctype,和空行(空行换成内容为空的占位符,收拾译文时才不会被压掉)。
+const PAGE_RE = new RegExp(`${INLINE_RE.source}|<!doctype[^>]*>|(?<=\\n)[ \\t　]*(?=\\r?\\n)`, 'giu');
+
+/**
+ * 网页整块送翻时的占位:样式、脚本连内容一起换掉(里面有给人读的字的除外,那种只换标签),
+ * 再把挨在一起的占位符并成一个。模型只看得见要翻的字,代码由插件原样放回。
+ */
+export function maskPage(core) {
+    const tokens = [];
+    const hold = (m) => { tokens.push(m); return `⟦${tokens.length}⟧`; };
+    const mask = (code) => code.replace(PAGE_RE, (m, name) => {
+        if (!name || !codeHasText(name, m)) return hold(m);
+        const open = m.indexOf('>') + 1, close = m.lastIndexOf('</');
+        const inner = m.slice(open, close).replace(/(?<=\n)[ \t　]*(?=\r?\n)/g, hold);
+        return hold(m.slice(0, open)) + inner + hold(m.slice(close));
+    });
+    const first = mask(String(core));
+    const runs = [];
+    const masked = first.replace(/⟦\d+⟧(?:\s*⟦\d+⟧)*/g, (run) => { runs.push(unmask(run, tokens)); return `⟦${runs.length}⟧`; });
+    return { masked, tokens: runs };
+}
+
 /** 占位符还原;tokens 不够时留着占位符原样(调用方应已校验过数量)。 */
 export function unmask(text, tokens) {
     return String(text).replace(PLACEHOLDER_RE, (m, k) => (tokens[Number(k) - 1] ?? m));
 }
 
-/** 区域内按空行切段(注释内部的空行不切)。返回 [{ start, end }](相对原文的绝对位置,含段落首尾空白)。 */
-function splitRegion(src, region, comments) {
-    const text = src.slice(region.start, region.end);
+/** [from, to) 之内按空行切段(keep 里的区间——注释、整段样式脚本——内部的空行不切)。返回 [{ start, end }](相对原文的绝对位置,含段落首尾空白)。 */
+function splitBlank(src, from, to, keep) {
     const pieces = [];
-    let cur = 0;
-    for (const m of text.matchAll(BLANK_LINE_RE)) {
-        if (inRanges(region.start + m.index, comments)) continue;
-        pieces.push({ start: region.start + cur, end: region.start + m.index });
-        cur = m.index + m[0].length;
+    let cur = from;
+    for (const m of src.slice(from, to).matchAll(BLANK_LINE_RE)) {
+        if (inRanges(from + m.index, keep)) continue;
+        pieces.push({ start: cur, end: from + m.index });
+        cur = from + m.index + m[0].length;
     }
-    pieces.push({ start: region.start + cur, end: region.end });
+    pieces.push({ start: cur, end: to });
     return pieces;
+}
+
+/** 围栏外的文字、和文字类代码块里面的文字:按空行切。 */
+function splitText(src, from, to, comments) {
+    const keep = [...comments];
+    for (const m of src.slice(from, to).matchAll(CODE_ELEMENT_RE)) keep.push([from + m.index, from + m.index + m[0].length]);
+    return splitBlank(src, from, to, keep);
+}
+
+/**
+ * 区域切成段落。围栏代码块由插件自己保管:围栏行永远不进任何一段的正文,装回时原样还在原位。
+ *   代码 → 整块一段,不送翻;网页 → 里面有给人读的字才送,整块一段、不拆;文字 → 里面照常按空行切段。
+ */
+function splitRegion(src, region, comments) {
+    const pieces = [];
+    let cur = region.start;
+    for (const f of findFences(src.slice(region.start, region.end), pos => inRanges(region.start + pos, comments))) {
+        const at = (n) => region.start + n;
+        pieces.push(...splitText(src, cur, at(f.start), comments));
+        cur = at(f.end);
+        if (!f.inner) { pieces.push({ start: at(f.start), end: at(f.end), skip: 'fence' }); continue; }
+        const [a, b] = [at(f.inner.start), at(f.inner.end)];
+        const body = src.slice(a, b);
+        const kind = blockKind(f.info, body);
+        if (kind === 'text') {
+            pieces.push({ start: at(f.start), end: a, skip: 'fence' }, ...splitText(src, a, b, comments), { start: b, end: at(f.end), skip: 'fence' });
+        } else if (kind === 'page' && pageHasText(body)) {
+            pieces.push({ start: at(f.start), end: a, skip: 'fence' }, { start: a, end: b, page: true }, { start: b, end: at(f.end), skip: 'fence' });
+        } else pieces.push({ start: at(f.start), end: at(f.end), skip: 'code' });
+    }
+    pieces.push(...splitText(src, cur, region.end, comments));
+    return pieces;
+}
+
+/** 网页里有没有给人读的字:显示出来的,或写在脚本、样式里的。 */
+function pageHasText(code) {
+    if (HAS_LETTER_RE.test(pageText(code))) return true;
+    for (const m of code.matchAll(CODE_ELEMENT_RE)) if (codeHasText(m[1], m[0])) return true;
+    return false;
 }
 
 /**
  * 切分一楼。返回:
  *   mode / reason / regions:同 findRegions
- *   paras: 区域内全部段落 [{ start, end, core, skip, fp?, masked?, tokens? }]
- *          start/end 是去掉首尾空白之后的段落正文在原文里的位置
+ *   paras: 区域内全部段落 [{ start, end, core, skip, page?, fp?, masked?, tokens? }]
+ *          start/end 是去掉首尾空白之后的段落正文在原文里的位置;page = 整块送翻的网页
  *   units: 要送翻的段落(paras 里 skip 为 null 的那些)
+ * plainCut:v0.2.2 及以前的切法——只按空行切,不认代码块。旧译文是按那种段落存的,只给旧记录用(见 store.segFor)。
  */
-export function segment(mes, tags) {
+export function segment(mes, tags, { plainCut = false } = {}) {
     const src = String(mes ?? '');
     const reg = findRegions(src, tags);
     const comments = commentRanges(src);
     const paras = [];
     for (const region of reg.regions) {
-        for (const p of splitRegion(src, region, comments)) {
+        for (const p of plainCut ? splitBlank(src, region.start, region.end, comments) : splitRegion(src, region, comments)) {
             const raw = src.slice(p.start, p.end);
             const lead = raw.length - raw.trimStart().length;
             const core = raw.trim();
             const start = p.start + lead;
             const end = start + core.length;
-            const skip = classifyParagraph(core);
-            const para = { start, end, core, skip };
-            if (!skip) Object.assign(para, { fp: paraFingerprint(core) }, maskInline(core));
+            const skip = p.skip || classifyParagraph(core);
+            const para = { start, end, core, skip: p.page ? null : skip };
+            if (p.page) para.page = true;
+            if (!para.skip) Object.assign(para, { fp: paraFingerprint(core) }, p.page ? maskPage(core) : maskInline(core));
             paras.push(para);
         }
     }
@@ -175,14 +321,14 @@ export function segment(mes, tags) {
 
 /**
  * 装回:segs 是「段落指纹 → 译文(已还原占位符)」。有译文的段落换成译文,其余一切按原文 slice 拼回。
- * 返回显示用全文。一段都没换时返回值与原文完全相同。
+ * 返回显示用全文。一段都没换时返回值与原文完全相同。opts 同 segment。
  */
-export function assemble(mes, tags, segs) {
+export function assemble(mes, tags, segs, opts) {
     const src = String(mes ?? '');
     if (!segs || typeof segs !== 'object') return src;
     let out = '';
     let pos = 0;
-    for (const u of segment(src, tags).units) {
+    for (const u of segment(src, tags, opts).units) {
         const t = Object.prototype.hasOwnProperty.call(segs, u.fp) ? segs[u.fp] : null;
         if (typeof t !== 'string' || !t) continue;
         out += src.slice(pos, u.start) + t;

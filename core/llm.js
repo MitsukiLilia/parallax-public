@@ -120,11 +120,30 @@ function onPromptReady(eventData) {
     }
 }
 
+/**
+ * 设置里选的连接配置现在能不能拿来单独发请求。
+ * missing:配置已经被删掉(设置页这时显示的是「跟随酒馆当前连接」,所以照它说的走当前连接);
+ * excluded:酒馆 1.20 起可以在配置里排除「自定义连接」,这样的配置官方不让后台请求用。
+ * 查不到配置列表时返回 ok,原样交给官方。
+ */
+export function profileState(ctx, profileId) {
+    if (!profileId) return 'none';
+    const list = ctx.extensionSettings?.connectionManager?.profiles;
+    if (!Array.isArray(list)) return 'ok';
+    const profile = list.find(p => p?.id === profileId);
+    if (!profile) return 'missing';
+    return profile['custom-connection']?.excluded === true ? 'excluded' : 'ok';
+}
+
+export const PROFILE_EXCLUDED_MESSAGE = '这份连接配置排除了「自定义连接」,没法单独用它发请求。请换一份配置,或在连接配置里把自定义连接勾回去';
+
 export async function callLLM(ctx, systemPrompt, userContent, { profileId, customApi, responseLength } = {}) {
     if (customApi?.enabled && customApi.baseUrl && customApi.model) {
         return await callCustomApi(customApi, systemPrompt, userContent, responseLength);
     }
-    if (profileId && ctx.ConnectionManagerRequestService) {
+    const state = profileState(ctx, profileId);
+    if (state === 'excluded') throw new Error(PROFILE_EXCLUDED_MESSAGE);
+    if (state === 'ok' && ctx.ConnectionManagerRequestService) {
         const messages = [{ role: 'system', content: systemPrompt }, { role: 'user', content: userContent }];
         const constructed = ctx.ConnectionManagerRequestService.constructPrompt(messages, profileId);
         const result = await ctx.ConnectionManagerRequestService.sendRequest(profileId, constructed, responseLength || RESPONSE_BUDGET);

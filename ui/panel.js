@@ -250,7 +250,10 @@ export function createPanel({ getCtx, onChanged }) {
         const profiles = c.ConnectionManagerRequestService?.getSupportedProfiles?.() || [];
         const ca = s.customApi;
         const models = ui.models;
-        const opts = [['', '跟随酒馆当前连接'], ...profiles.map(p => [p.id, p.name])];
+        // 排除了「自定义连接」的配置(酒馆 1.20 起)不能单独发请求,不列出来
+        const excluded = p => p?.['custom-connection']?.excluded === true;
+        // 已经选着的那份后来才被排除:留在列表里并标明,免得下拉框显示成「跟随当前连接」而翻译却在报错
+        const opts = [['', '跟随酒馆当前连接'], ...profiles.filter(p => !excluded(p) || p.id === s.profileId).map(p => [p.id, excluded(p) ? `${p.name}(排除了自定义连接,不能用)` : p.name])];
         const modelOpts = models.list.includes(ca.model) || !ca.model ? models.list : [ca.model, ...models.list];
         const lang = effectiveLang(c, s);
         const langOpts = [...SOURCE_LANGS, ...s.langs];

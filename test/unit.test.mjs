@@ -493,6 +493,14 @@ test('导出:去标签与注释,<br> 变换行,空行压成一个', () => {
     assert.equal(stripMarkup('甲<!-- 注 -->乙<br>丙\n\n\n\n<b>丁</b>  '), '甲乙\n丙\n\n丁');
 });
 
+test('导出:代码块里的网页只留给人读的字,普通代码块原样', () => {
+    const page = '正文。\n\n```html\n<!DOCTYPE html>\n<html><head><title>面板</title><style>\n.a { color: red; }\n</style></head>\n<body><div class="a">体力 9/10</div>\n<script>\nif (1 < 2) { run(); }\n</script></body></html>\n```\n\n后文。';
+    assert.equal(stripMarkup(page), '正文。\n\n体力 9/10\n\n后文。');
+    assert.equal(stripMarkup('甲\n<style>.a{}</style>\n乙'), '甲\n\n乙');
+    assert.equal(stripMarkup('甲\n\n```\n留言:明天见\n```\n\n乙'), '甲\n\n```\n留言:明天见\n```\n\n乙');
+    assert.equal(stripMarkup('甲\n\n```\n没有收尾的 <b>代码块</b>'), '甲\n\n```\n没有收尾的 代码块');
+});
+
 test('导出:只收 AI 楼,取指定标签,译文优先,没翻的标出来', () => {
     const mk = (mes, extra = {}) => ({ mes, extra, is_user: false });
     const body = '<think>考える</think>\n<content>\n一段目。\n\n二段目。\n</content>\n<status>\n状態。\n</status>';
@@ -520,7 +528,11 @@ test('导出:只收 AI 楼,取指定标签,译文优先,没翻的标出来', () 
     assert.ok(res.text.includes('第3章(未翻译)\n\n三楼的一段目。'));
     assert.ok(res.text.includes('第4章\n\n隐藏楼译文1')); // 被隐藏的旧楼照收,章号按收进来的顺序
     const bare = buildExport(chat, { fallbackTags: tags, exportTags: ['content'], titles: false });
-    assert.ok(bare.text.startsWith('译文1\n\n译文2\n\n\n只翻了这一段') && !/第\d+章/.test(bare.text)); // 关掉小标题
+    // 关掉小标题:没有章号,没翻完的楼照样标出来,翻完的楼不标
+    assert.ok(bare.text.startsWith('译文1\n\n译文2\n\n\n(部分未翻译)\n\n只翻了这一段\n\n二段目。\n\n\n(未翻译)\n\n三楼的一段目。'));
+    assert.ok(!/第\d+章/.test(bare.text));
+    assert.ok(bare.text.includes('\n\n\n隐藏楼译文1'));
+    assert.equal(bare.untranslated, 2);
     assert.ok(!res.text.includes('ユーザー') && !res.text.includes('考える') && !res.text.includes('状態') && !res.text.includes('<'));
 });
 
@@ -868,4 +880,276 @@ test('重翻:语言在任务开始时按「当前预设 → 全局」取,残留�
     await gate.whenIdle();
     assert.ok(w.calls[0].system.startsWith(DEFAULT_PROMPT));
     assert.equal(getRecord(w.chat[1])?.missing, 1); // 日语线:带假名 = 没翻成
+});
+
+test('解析:回复里的围栏都是模型自己加的,全部去掉;包整份输出的那对连同后面的结束语一起不要', () => {
+    // 送出去的段落里没有围栏(由插件保管),模型给某一段套上的围栏不能留,否则和插件放回的叠成两层
+    const m = parseReply('[[1]]\n前文\n[[2]]\n```html\n⟦1⟧油量九成⟦2⟧\n```\n[[3]]\n结尾');
+    assert.deepEqual([...m.values()], ['前文', '⟦1⟧油量九成⟦2⟧', '结尾']);
+    const m2 = parseReply('译文:\n```text\n[[1]]\n前文\n```js\nlet a = 1;\n```\n[[2]]\n后文\n```\n以上。');
+    assert.deepEqual([...m2.values()], ['前文\nlet a = 1;', '后文']);
+    // 外层只有开围栏(输出被截断),里面那一对不能当成它的收尾
+    const m3 = parseReply('```\n<parallax_output>\n[[1]]\n甲\n[[2]]\n```\n乙\n```\n[[3]]\n丙');
+    assert.deepEqual([...m3.values()], ['甲', '乙', '丙']);
+    assert.deepEqual([...parseReply('```\n[[1]]\n甲\n[[2]]\n```\n乙\n```\n[[3]]\n丙').values()], ['甲', '乙', '丙']);
+    // 行首的行内代码不是围栏
+    assert.equal(parseReply('[[1]]\n```灯```亮了').get(1), '```灯```亮了');
+});
+
+// ── 围栏代码块 ──
+
+import { blockKind, findFences, maskPage, pageText } from '../core/segment.js';
+import { looksForeign } from '../core/translate.js';
+import { segFor, usesPlainCut, canRecut } from '../core/store.js';
+
+const F = '```';
+const LETTER = `${F}\n友へ。\n\n鍵は青い缶の底です。\n雨の日は窓を閉めて。\n\n追伸、猫をよろしく。\n${F}`;
+const CSS = `${F}css\n.lamp { color: #123456; }\n\n.lamp p { margin: 0; }\n${F}`;
+const PAGE = `${F}html\n<!DOCTYPE html>\n<html>\n<head>\n<style>\n.box { padding: 8px; }\n\n.box p { margin: 0; }\n</style>\n</head>\n<body>\n<div class="box"><p>油の残りは三割です</p></div>\n\n<script>\nconst box = document.querySelector(".box");\n\nbox.dataset.ready = "1";\n</script>\n</body>\n</html>\n${F}`;
+const wrapFloor = (...p) => `<content>\n${p.join('\n\n')}\n</content>`;
+const fenceLines = (s) => s.split('\n').filter(l => /^\s*```/.test(l));
+/** 假模型:逐段套 fn;记下每次请求收到的段落。 */
+const echoCall = (log, fn = fakeZh) => async (sys, user) => {
+    const items = ('\n' + user).split(/\n\[\[\d+\]\]\n/).slice(1);
+    log.push(items);
+    return `<parallax_output>\n${items.map((t, i) => `[[${i + 1}]]\n${fn(t, i)}`).join('\n')}\n</parallax_output>`;
+};
+
+test('代码块:中间有空行也算一整块,围栏行不进任何一段;没收尾的只有那一行单独留出来', () => {
+    const mes = wrapFloor('手紙が届いた。', LETTER, '画面も直した。', CSS, '状態が映った。', PAGE, '夜が来た。');
+    const { units, paras } = segment(mes, ['content']);
+    assert.deepEqual(units.map(u => u.core.slice(0, 6)), ['手紙が届いた', '友へ。', '鍵は青い缶の', '追伸、猫をよ', '画面も直した', '状態が映った', '<!DOCT', '夜が来た。'].map(s => s.slice(0, 6)));
+    for (const u of units) assert.ok(!u.core.includes(F) && !u.masked.includes(F), u.core);
+    assert.deepEqual(paras.filter(p => p.skip === 'code').map(p => p.core), [CSS]);
+    assert.equal(units.filter(u => u.page).length, 1);
+    // 前后没有空行,围栏贴着正文:照样分得开
+    assert.deepEqual(segment(`前の文。\n${F}\n中の文。\n${F}\n後の文。`, []).units.map(u => u.core), ['前の文。', '中の文。', '後の文。']);
+    // 没收尾:围栏行留在原位,后面照常送翻;下一块不受牵连
+    const open = `前の文。\n\n${F}\n\n中の文。\n\n${CSS}\n\n後の文。`;
+    assert.deepEqual(segment(open, []).units.map(u => u.core), ['前の文。', '中の文。', '後の文。']);
+    // 更长的外层围栏里可以有短的
+    assert.equal(findFences('````\n```js\na\n```\n````').length, 1);
+    // 注释里的围栏不算;CRLF 照认;波浪线装饰不是围栏
+    assert.equal(segment(`<!--\n${F}\n-->\n\n本文。\n\n${F}\n手紙。\n${F}`, []).units.length, 2);
+    assert.deepEqual(segment(`文。\r\n\r\n${F}\r\n手紙。\r\n${F}\r\n`, []).units.map(u => u.core), ['文。', '手紙。']);
+    assert.deepEqual(segment('~~~歌~~~\n\n~~~ 夜の歌', []).units.map(u => u.core), ['~~~歌~~~', '~~~ 夜の歌']);
+});
+
+test('代码块:按语言标注分类;没有标注的看内容,拿不准当文字', () => {
+    for (const l of ['css', 'js', 'JavaScript', 'python']) assert.equal(blockKind(l, '名前: 角色甲'), 'code', l);
+    // yaml、json、xml 常用来写状态栏,里面的字要照常翻译
+    for (const l of ['text', 'txt', 'plain', 'markdown', 'yaml', 'yml', 'json', 'xml']) assert.equal(blockKind(l, '<div>a</div>'), 'text', l);
+    assert.equal(blockKind('html', '<p>字</p>'), 'page');
+    assert.equal(blockKind('', '友へ。\n鍵は青い缶の底です。'), 'text');
+    assert.equal(blockKind('手紙', '友へ。'), 'text');
+    assert.equal(blockKind('', '<!DOCTYPE html>\n<html></html>'), 'page');
+    assert.equal(blockKind('', '.a {\n  color: red;\n}\nlet b = 1;'), 'code');
+    assert.equal(blockKind('', '一行目。\n二行目;'), 'text');
+    // 网页里没有给人读的字:当代码,不送
+    assert.deepEqual(segment(`${F}html\n<style>.a{}</style>\n<script>go(1); // メモ\n</script>\n${F}`, []).units, []);
+});
+
+test('代码块:网页整块一段,只露出要翻的字,代码连空行逐字还原', () => {
+    const [u] = segment(PAGE, []).units;
+    assert.equal(u.masked, '⟦1⟧油の残りは三割です⟦2⟧');
+    assert.equal(unmask(u.masked, u.tokens), u.core);
+    // 写在脚本里、给人看的台词照样露出来;普通脚本不露
+    const js = '<div id="a"></div>\n<script>\nconst t = "灯りは二つ";\n\nshow(t);\n</script>';
+    const m = maskPage(js);
+    assert.ok(m.masked.includes('灯りは二つ') && !/\n[ \t]*\n/.test(m.masked));
+    assert.equal(unmask(m.masked, m.tokens), js);
+    assert.equal(maskPage('<script>const msg = "The lamp is lit again";</script>').masked.includes('The lamp is lit'), true);
+    assert.equal(pageText(u.core).trim(), '油の残りは三割です');
+});
+
+test('代码块:翻完一次请求就齐,围栏的个数和位置与原文一致;代码逐字不变', async () => {
+    const mes = wrapFloor('手紙が届いた。', LETTER, CSS, `${F}json\n{"a":1,"b":[2,3]}\n${F}`, PAGE, '夜が来た。');
+    const units = segment(mes, ['content']).units;
+    const log = [];
+    const res = await translateUnits(units, { call: echoCall(log) });
+    assert.equal(res.requests, 1);
+    assert.equal(res.failed.size, 0);
+    assert.ok(!log[0].join('\n').includes(F));
+    const out = assemble(mes, ['content'], Object.fromEntries(res.done));
+    assert.deepEqual(fenceLines(out), fenceLines(mes));
+    assert.ok(out.includes(CSS));
+    assert.equal(out, fakeZh(mes)); // 除了假名换成「译」,一个字节都没动
+    // 网页块里的英文代码不算残留(英语线)
+    const en = segment(`${F}html\n<script>const t = "角色甲"; // set the box ready now please\n</script><p>The lamp is lit tonight.</p>\n${F}`, []).units;
+    const r2 = await translateUnits(en, { lang: 'en', call: echoCall([], t => t.replace('The lamp is lit tonight.', '今夜灯亮着。')) });
+    assert.equal(r2.failed.size, 0);
+});
+
+test('不在围栏里的 <style> / <script>:整段跳过,夹在正文里的换成占位符,中间的空行不切', () => {
+    const style = '<style>\n.a { margin: 0; }\n\n.b { margin: 0; }\n</style>';
+    const seg = segment(`春が来た。\n\n${style}\n\n<script>go(1);</script>\n\n夏が来た。\n${style}`, []);
+    assert.deepEqual(seg.paras.filter(p => p.skip === 'code').map(p => p.core), [style, '<script>go(1);</script>']);
+    assert.deepEqual(seg.units.map(u => u.masked), ['春が来た。', '夏が来た。\n⟦1⟧']);
+});
+
+// ── 原样返回 ──
+
+test('原样返回:看不出是待翻语言的直接收下,不重试', async () => {
+    const zh = ['码头上的风停了下来,水面像一面镜子。', '角色甲把药箱放在栈桥边,抬头看了看天色。', '灯塔亮起来的时候,所有人都已经回家了。'];
+    const log = [];
+    const res = await translateUnits(segment(zh.join('\n\n'), []).units, { call: echoCall(log) });
+    assert.equal(res.requests, 1);
+    assert.equal(res.failed.size, 0);
+    assert.equal(looksForeign('ja', '码头上的风停了下来。'), false);
+    assert.equal(looksForeign('ja', '風が止んだ。'), true);
+    assert.equal(looksForeign('ja', 'No cracks visible on deck.'), true); // 日文里夹的英文段落:再问一次
+    assert.equal(looksForeign('ja', '晴れ → 曇り'), true);
+    assert.equal(looksForeign('ja', 'GPS / WiFi'), false);
+    assert.equal(looksForeign('en', '角色甲打开 GPS 看了一眼。'), false);
+    assert.equal(looksForeign('en', 'The wind had stopped.'), true);
+    assert.equal(looksForeign('none', '码头上的风停了下来。'), false);
+    assert.equal(looksForeign('none', 'Le vent est tombé.'), true);
+});
+
+test('原样返回:待翻语言的一段最多再问一次,还是原样就收下;大部分都原样返回时照旧重试、不照收', async () => {
+    const units = mkUnits(6);
+    const log = [];
+    const res = await translateUnits(units, { call: echoCall(log, t => (t.startsWith('第3段') ? t : fakeZh(t))) });
+    assert.deepEqual(log.map(l => l.length), [6, 1]);
+    assert.equal(res.failed.size, 0);
+    assert.equal(res.done.get('fp2'), units[2].masked);
+    // 模型偷懒,整楼原样交回:拆分重试到上限,仍算没翻成
+    const lazy = await translateUnits(units, { call: echoCall([], t => t) });
+    assert.equal(lazy.done.size, 0);
+    assert.equal(lazy.failed.size, 6);
+    assert.equal(lazy.requests, 8);
+    // 补翻只送缺的那一段:比例按整楼算,不会因为「这次只有一段」就当成偷懒
+    assert.equal((await translateUnits(units.slice(0, 1), { settled: 5, call: echoCall([], t => t) })).failed.size, 0);
+    assert.equal((await translateUnits(units.slice(0, 1), { call: echoCall([], t => t) })).failed.size, 1);
+});
+
+// ── 带代码块的楼:重翻、手改、旧记录 ──
+
+const itemsOf = (user) => ('\n' + user).split(/\n\[\[\d+\]\]\n/).slice(1);
+
+test('带代码块的楼:重翻文字块里的一段只送里面的文字,代码框不散;原样交回时旧译文不动;网页手改保留空行', async () => {
+    const w = gateWorld();
+    const mes = wrapFloor('手紙が届いた。', LETTER, CSS, PAGE);
+    const msg = { mes, extra: {} };
+    w.chat.push(msg);
+    gate.enqueue(w.ctx(), 0, 'manual');
+    const call = (fn) => gate.configure({ call: async (c, s, user) => { w.calls.push({ user }); return itemsOf(user).map((t, i) => `[[${i + 1}]]\n${fn(t)}`).join('\n'); } });
+    call(fakeZh);
+    await gate.whenIdle();
+    assert.equal(getRecord(msg).missing, 0);
+    assert.equal(getRecord(msg).cut, 2);
+    assert.deepEqual(fenceLines(msg.extra.display_text), fenceLines(mes));
+    const units = segment(mes, ['content']).units;
+    w.calls.length = 0;
+    call(() => '新译文');
+    assert.equal(await gate.retranslateSeg(w.ctx(), 0, units[1].fp), true);
+    assert.deepEqual(itemsOf(w.calls[0].user), ['友へ。']);
+    assert.ok(msg.extra.display_text.includes(`${F}\n新译文\n\n鍵译青译缶译底译译。`));
+    assert.deepEqual(fenceLines(msg.extra.display_text), fenceLines(mes));
+    call(t => t);
+    assert.equal(await gate.retranslateSeg(w.ctx(), 0, units[1].fp), false);
+    assert.equal(getRecord(msg).segs[units[1].fp], '新译文');
+    // 网页那段手改:没动过不算改(译文里本来就有空行),改了只换改的字
+    const page = units.find(u => u.page);
+    const cur = getRecord(msg).segs[page.fp];
+    assert.equal(gate.saveManualSeg(w.ctx(), 0, page.fp, cur), false);
+    assert.equal(gate.saveManualSeg(w.ctx(), 0, page.fp, cur.replace('三割', '三成')), true);
+    assert.equal(getRecord(msg).segs[page.fp], cur.replace('三割', '三成'));
+});
+
+/** 按旧版的样子存一份记录:旧切法的指纹,没有 cut 字段。segsOf(core, i) 返回 null = 那一段缺。 */
+function oldRecord(mes, segsOf) {
+    const units = segment(mes, ['content'], { plainCut: true }).units;
+    const segs = {};
+    units.forEach((u, i) => { const t = segsOf(u.core, i); if (t !== null) segs[u.fp] = t; });
+    const extra = { parallax: { v: 1, src: srcFingerprint(mes), segs, missing: units.length - Object.keys(segs).length, at: 1, off: false, tags: ['content'] } };
+    return { msg: { mes, extra }, units };
+}
+
+test('旧记录:按旧切法原样显示;没翻的纯代码段不再算缺;没有代码块的楼直接当新记录', () => {
+    const mes = wrapFloor('手紙が届いた。', LETTER, CSS, '夜が来た。');
+    const { msg, units } = oldRecord(mes, (c) => (c.includes('lamp') ? null : fakeZh(c)));
+    assert.equal(usesPlainCut(msg), true);
+    assert.equal(getRecord(msg).missing, 2);
+    renderDisplay(msg);
+    assert.equal(msg.extra.display_text, fakeZh(mes)); // 和旧版装回的一模一样
+    assert.equal(missingUnits(msg, ['content']).length, 0);
+    // 普通写入仍按旧切法存,旧译文一段不少
+    const before = { ...getRecord(msg).segs };
+    writeResults(msg, ['content'], new Map());
+    assert.deepEqual(getRecord(msg).segs, before);
+    assert.equal(getRecord(msg).missing, 0);
+    assert.equal(getRecord(msg).cut, undefined);
+    assert.equal(floorText(msg, ['content']).state, 'full');
+    // 手改旧记录里带围栏的那一段
+    assert.equal(saveManual(msg, ['content'], units[1].fp, `${F}\n手改的抬头`), true);
+    assert.equal(canRecut(msg, ['content']), false); // 新切法里没有这一段,换了手改的就没了
+    assert.equal(usesPlainCut(manualMsg().msg), false);
+    // 换了原文(新 swipe 继承旧记录):旧条目清空,改用新切法
+    const child = { mes: wrapFloor('別の文。', LETTER.replace(/[^\n`]+/g, '違う文。')), extra: structuredClone(msg.extra) };
+    reconcile(child, ['content']);
+    assert.deepEqual(getRecord(child).segs, {});
+    assert.equal(getRecord(child).cut, 2);
+});
+
+test('旧记录:重翻此段不送围栏、代码框不散;整楼重翻换成新切法,没翻全就保留旧的', async () => {
+    const w = gateWorld();
+    const mes = wrapFloor('手紙が届いた。', LETTER, PAGE, '夜が来た。');
+    const { msg, units } = oldRecord(mes, (c) => c.split('\n').filter(l => !l.startsWith(F)).join('\n').replace(/[ぁ-ゖ]/g, '旧')); // 旧版丢了围栏
+    w.chat.push(msg);
+    const call = (fn) => gate.configure({ call: async (c, s, user) => { w.calls.push({ user }); return itemsOf(user).map((t, i) => { const r = fn(t); return r === null ? '' : `[[${i + 1}]]\n${r}`; }).join('\n'); } });
+    call(fakeZh);
+    assert.equal(units[1].core, `${F}\n友へ。`);
+    assert.equal(await gate.retranslateSeg(w.ctx(), 0, units[1].fp), true);
+    assert.deepEqual(itemsOf(w.calls[0].user), ['友へ。']);
+    assert.equal(getRecord(msg).segs[units[1].fp], `${F}\n友译。`);
+    // 旧版丢掉的另外半边围栏跟着补上,别的字不动
+    assert.deepEqual(fenceLines(msg.extra.display_text), fenceLines(mes));
+    assert.equal(getRecord(msg).segs[units[3].fp], `追伸、猫旧旧旧旧旧。\n${F}`);
+    // 有一段始终翻不出来:不换切法,别的段落的旧译文都还在
+    const segsBefore = { ...getRecord(msg).segs };
+    call((t) => (t.includes('油の残り') ? null : fakeZh(t)));
+    assert.equal(gate.retranslateFloor(w.ctx(), 0), true);
+    await gate.whenIdle();
+    assert.equal(usesPlainCut(msg), true);
+    assert.deepEqual(Object.keys(getRecord(msg).segs).sort(), Object.keys(segsBefore).sort());
+    // 全翻成了:换成新切法,围栏回来了
+    call(fakeZh);
+    assert.equal(gate.retranslateFloor(w.ctx(), 0), true);
+    await gate.whenIdle();
+    assert.equal(getRecord(msg).cut, 2);
+    assert.equal(getRecord(msg).missing, 0);
+    assert.equal(msg.extra.display_text, fakeZh(mes));
+});
+
+test('导出:代码块整块不要,文字块保留,不漏 DOCTYPE', () => {
+    assert.equal(stripMarkup(`甲\n\n${CSS}\n\n乙\n\n${F}\nfunction a() {\n  go(1);\n}\n${F}\n\n丙`), '甲\n\n乙\n\n丙');
+    assert.equal(stripMarkup(`甲\n\n${PAGE}\n\n乙`), '甲\n\n油の残りは三割です\n\n乙');
+    assert.equal(stripMarkup(`甲\n\n${LETTER}`), `甲\n\n${LETTER}`);
+    // 旧版译文丢了围栏的楼
+    assert.equal(stripMarkup(PAGE.split('\n').slice(1, -1).join('\n')), '油の残りは三割です');
+});
+
+test('解析:译文里以 [3]、【1】 开头的行不当成编号', () => {
+    // 模型用了 [[n]]:只认这一种,数组的 [3], 和带编号的小标题都留在正文里
+    const m = parseReply('<parallax_output>\n[[1]]\n{\n"a": [\n[3],\n[4]\n]\n}\n[[2]]\n[1] 灯塔的历史\n【2】早晨的准备\n</parallax_output>', 2);
+    assert.equal(m.get(1), '{\n"a": [\n[3],\n[4]\n]\n}');
+    assert.equal(m.get(2), '[1] 灯塔的历史\n【2】早晨的准备');
+    assert.equal(m.size, 2);
+    // 编号超出这一批的段数:当正文
+    const m2 = parseReply('[[1]]\n第一段\n[[7]] 这不是编号\n[[2]]\n第二段', 2);
+    assert.equal(m2.get(1), '第一段\n[[7]] 这不是编号');
+    assert.equal(m2.get(2), '第二段');
+    // 模型完全没用 [[n]] 时,宽松写法照旧认
+    const m3 = parseReply('【1】第一段\n[2]\n第二段', 2);
+    assert.equal(m3.get(1), '第一段');
+    assert.equal(m3.get(2), '第二段');
+});
+
+test('导出:处理指令去掉、实体还原、数据块里的 title 留着、表格的格子不连在一起', async () => {
+    const { stripMarkup } = await import('../core/export.js');
+    assert.equal(stripMarkup('<?xml version="1.0"?>\n<status><title>灯塔看守</title><note>甲 &amp; 乙 &lt;3&gt; &#x4E2D;</note></status>'), '灯塔看守甲 & 乙 <3> 中');
+    // 整页网页里的 <title> 是标签页名字,不要;<head> 整段不要
+    assert.equal(stripMarkup('<!DOCTYPE html><html><head><title>面板</title><meta charset="utf-8"></head><body><p>正文</p></body></html>'), '正文');
+    assert.equal(stripMarkup('<table><tr><th>星期</th><th>值班人</th></tr><tr><td>周一</td><td>角色甲</td></tr></table>'), '星期　值班人\n周一　角色甲');
 });

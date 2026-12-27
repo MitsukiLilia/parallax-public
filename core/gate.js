@@ -6,7 +6,7 @@
 import { getSettings, presetTags, currentCharacter, effectiveLang } from './settings.js';
 import { callLLM, llmOptsFrom } from './llm.js';
 import { mergeGlossary, translateUnits } from './translate.js';
-import { segment } from './segment.js';
+import { assemble, segment } from './segment.js';
 import * as store from './store.js';
 import { status, emitChange, pushNotice } from './bus.js';
 
@@ -204,16 +204,17 @@ const taskKey = (chatId, mesId, m, redo) =>
  * 入队一楼。mode: 'auto' | 'manual' | 'fill' | 'bulk'(成批补翻) | 'redo'(重翻)。同键任务不重复入队。返回是否入队。
  * 重翻任务另带:
  *   redo: Set<段落指纹>,要重翻的段落。任务按它取段落,不看缺不缺;旧译文留到新译文写回的那一刻才被盖掉,所以失败时旧的还在。
+ *   recut: 旧切法的楼这次换成新切法(整楼重翻;redo 里的指纹也是新切法的)。
  *   overwriteManual: 手改过的段落也照翻,成功后清掉手改标记(「重翻此段」:用户点名要重翻这一段)。
  *   onDone(written: Set<fp>): 任务结束(成功、失败、被丢弃、被撤掉)时叫一次,written 是真的写进去的段落。
  */
-export function enqueue(ctx, mesId, mode = 'manual', { redo = null, overwriteManual = false, onDone = null } = {}) {
+export function enqueue(ctx, mesId, mode = 'manual', { redo = null, recut = false, overwriteManual = false, onDone = null } = {}) {
     const m = ctx.chat?.[mesId];
     if (!m) return false;
     const chatId = chatIdOf(ctx);
     const key = taskKey(chatId, mesId, m, redo);
     if (running?.key === key || queue.some(t => t.key === key)) return false;
-    queue.push({ key, chatId, mesId, swipeId: m.swipe_id ?? 0, src: store.srcFingerprint(m.mes), mode, epoch, redo, overwriteManual, onDone });
+    queue.push({ key, chatId, mesId, swipeId: m.swipe_id ?? 0, src: store.srcFingerprint(m.mes), mode, epoch, redo, recut, overwriteManual, onDone });
     status.queued = queue.length;
     emitChange();
     pump();
@@ -275,7 +276,7 @@ async function runTask(task) {
     // 排队期间楼被改了:这份任务已经过期,新的事件会按新原文另行入队
     if (!m || store.srcFingerprint(m.mes) !== task.src || (m.swipe_id ?? 0) !== task.swipeId) return;
     const tags = tagsForFloor(ctx, m);
-    const seg = segment(m.mes, tags);
+    const seg = task.recut ? segment(m.mes, tags) : store.segFor(m, tags);
     if (seg.mode === 'none') {
         note(task.mesId, '这楼没找到勾选的标签');
         status.last = { ts: Date.now(), mesId: task.mesId, kind: 'error', missing: 0, msg: '这楼没找到勾选的标签' };
@@ -307,11 +308,33 @@ async function runTask(task) {
     const call = (system, user) => selfCall(() => (env.call || defaultCall)(ctx, system, user, s));
     // 语言在任务开始时取:当前预设记的那个,没有就用全局的
     const lang = effectiveLang(ctx, s);
-    const res = await translateUnits(units, {
+    // 旧切法的段落里可能混着围栏和代码:拆成小段去翻,回来再拼回那一段,围栏和代码原样在原位
+    const sent = units.flatMap(u => u.parts || [u]);
+    const res = await translateUnits(sent, {
         call, prompt: lang.prompt, lang: lang.residue, glossary, batchChars: s.batchChars,
+        settled: Math.max(0, seg.units.length - units.length),
         onProgress: (p) => { status.busy = { mesId: task.mesId, batch: p.batch, batches: p.batches, retry: p.retry }; emitChange(); },
     });
     status.busy = null;
+    const fresh = new Map();
+    const pieces = Object.fromEntries(res.done);
+    for (const u of units) {
+        const parts = u.parts || [u];
+        if (!parts.every(p => p.fp in pieces)) continue;
+        // 重翻时模型把原文原样交了回来:已有的译文比原文强,不盖
+        const old = task.redo ? store.getRecord(m)?.segs[u.fp] : undefined;
+        if (parts.length && typeof old === 'string' && old !== u.core && parts.every(p => pieces[p.fp] === p.core)) continue;
+        fresh.set(u.fp, u.parts ? assemble(u.core, [], pieces) : pieces[u.fp]);
+    }
+    // 旧切法的代码块可能跨好几段。重翻的这段把围栏带回来了,同一楼里别的段落丢掉的围栏也一起补上,免得只剩半边
+    if (units.some(u => fresh.has(u.fp) && store.refence(u.core, ''))) {
+        for (const u of seg.units) {
+            const old = store.getRecord(m)?.segs[u.fp];
+            if (!u.parts || fresh.has(u.fp) || store.isManual(m, u.fp) || typeof old !== 'string') continue;
+            const fixed = store.refence(u.core, old);
+            if (fixed) fresh.set(u.fp, fixed);
+        }
+    }
 
     // ── 写回前核对 ──
     const ctx2 = ctxNow();
@@ -327,23 +350,27 @@ async function runTask(task) {
     const intact = store.srcFingerprint(m2.mes) === task.src && (m2.swipe_id ?? 0) === task.swipeId;
     const tags2 = intact ? tags : tagsForFloor(ctx2, m2);
     // 翻译期间用户手改了其中的段落:手改的优先,模型的结果不盖上去(「重翻此段」是用户点名要盖的,除外)
-    const done = task.overwriteManual ? res.done : new Map([...res.done].filter(([fp]) => !store.isManual(m2, fp)));
+    const done = task.overwriteManual ? fresh : new Map([...fresh].filter(([fp]) => !store.isManual(m2, fp)));
     if (!intact) {
         // 原文变了:按段落指纹存本来就安全,只存仍然对得上的段落
-        const live = new Set(segment(m2.mes, tags2).units.map(u => u.fp));
+        const live = new Set(store.segFor(m2, tags2).units.map(u => u.fp));
         if (![...done.keys()].some(fp => live.has(fp))) {
             status.last = { ts: Date.now(), mesId: task.mesId, kind: 'discarded', missing: 0, msg: '翻译期间这楼的原文变了,译文没有可用的段落' };
             return;
         }
     }
     // 重翻没成的段落不在 done 里,writeResults 只盖 done 里有的:旧译文原样留着
-    const rec = store.writeResults(m2, tags2, done, { keepOff });
+    // 换切法要等每一段都有着落(翻成了,或新旧切法里是同一段、有旧译文):差一段就还按旧切法存,免得那一段变回原文
+    const recut = task.recut && intact && store.canRecut(m2, tags2)
+        && seg.units.every(u => done.has(u.fp) || typeof store.getRecord(m2).segs[u.fp] === 'string');
+    const rec = store.writeResults(m2, tags2, done, { keepOff, recut });
     if (task.overwriteManual) store.clearManual(m2, done.keys());
     task.written = new Set([...done.keys()].filter(fp => typeof rec.segs[fp] === 'string'));
     store.renderDisplay(m2, tags2);
     redraw(ctx2, task.mesId);
     scheduleSave();
-    const kept = task.redo ? new Set(units.map(u => u.fp).filter(fp => !done.has(fp))).size : 0;
+    const got = task.recut ? task.written : done;
+    const kept = task.redo ? new Set(units.map(u => u.fp).filter(fp => !got.has(fp))).size : 0;
     const keptMsg = kept ? `有 ${kept} 段没重翻成,旧译文保留` : '';
     const kind = res.error ? 'error' : (rec.missing ? 'partial' : 'ok');
     status.last = { ts: Date.now(), mesId: task.mesId, kind, missing: rec.missing, msg: res.error || keptMsg, requests: res.requests };
@@ -407,17 +434,19 @@ export function cancelQueued(mode) {
 export function redoPlan(ctx, mesId) {
     const m = ctx.chat?.[mesId];
     if (!m || !store.hasTranslation(m)) return { fps: [], manual: 0 };
-    const all = [...new Set(segment(m.mes, tagsForFloor(ctx, m)).units.map(u => u.fp))];
+    const tags = tagsForFloor(ctx, m);
+    const recut = store.canRecut(m, tags);
+    const all = [...new Set((recut ? segment(m.mes, tags) : store.segFor(m, tags)).units.map(u => u.fp))];
     const fps = all.filter(fp => !store.isManual(m, fp));
-    return { fps, manual: all.length - fps.length };
+    return { fps, manual: all.length - fps.length, ...(recut && { recut }) };
 }
 
 /** 重翻一楼里没手改过的全部段落,新译文盖掉旧的;没翻成的段落旧译文保留。返回是否入队。 */
 export function retranslateFloor(ctx, mesId) {
     if (!getSettings(ctx).enabled) { pushNotice('Parallax 已关闭'); return false; }
-    const { fps } = redoPlan(ctx, mesId);
+    const { fps, recut = false } = redoPlan(ctx, mesId);
     if (!fps.length) return false;
-    return enqueue(ctx, mesId, 'redo', { redo: new Set(fps) });
+    return enqueue(ctx, mesId, 'redo', { redo: new Set(fps), recut });
 }
 
 /** 只重翻一段(手改过的也照翻,成功后清掉手改标记)。返回 Promise<boolean>:这一段有没有换上新译文。 */
@@ -488,7 +517,7 @@ export function floorState(ctx, mesId) {
         busy: !!busy,
         has: store.hasTranslation(m),
         shown: isShown(m, mesId),
-        missing: rec?.src === store.srcFingerprint(m.mes) ? rec.missing : (rec ? store.missingUnits(m, store.tagsFor(m, presetTags(ctx))).length : 0),
+        missing: rec?.src === store.srcFingerprint(m.mes) && !store.usesPlainCut(m) ? rec.missing : (rec ? store.missingUnits(m, store.tagsFor(m, presetTags(ctx))).length : 0),
     };
 }
 
