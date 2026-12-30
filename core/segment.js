@@ -25,6 +25,9 @@ const INLINE_HTML = new Set([
     'strike', 'strong', 'sub', 'sup', 'time', 'u', 'var', 'wbr',
 ]);
 
+// 行首的段落编号写法([[3]]、【3】、[3]):和送翻时用的编号长得一样,模型照抄回来会被当成新一段的开头,所以也由插件保管。
+const MARK_LINE_RE = /^[ \t　]*(\[\[\s*\d+\s*\]\]|【\s*\d+\s*】|\[\s*\d+\s*\])/gm;
+
 export const PLACEHOLDER_RE = /⟦(\d+)⟧/g;
 export const SHORT_LIMIT = 12;
 
@@ -66,6 +69,31 @@ const CJK_RE = /[\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Han}]/u;
 // 脚本里的字符串,和字符串里连着 4 个以上单词(多半是给人看的句子)。长度都设了上限:面板里可能塞着几百 KB 的 base64,不设会卡住。
 const STRING_RE = /(["'`])((?:(?!\1)[^\n\\]|\\.){1,400})\1/g;
 const WORDS_RE = /(?:\b[A-Za-z'’]{1,20}[ ,.!?]+){3}[A-Za-z]/;
+
+// ── 数据格式的键名 ──
+
+/** 文字类代码块装的是不是数据格式:'yaml' / 'json' / 'ini'(toml 也算),不是返回 null。只认语言标注;没有标注的,整块能当 JSON 读出来才算。 */
+export function dataKind(info, body) {
+    const lang = lower(String(info).trim().split(/[\s{:,]/)[0]);
+    if (lang === 'yaml' || lang === 'yml') return 'yaml';
+    if (lang === 'json' || lang === 'jsonc' || lang === 'json5') return 'json';
+    if (lang === 'toml' || lang === 'ini') return 'ini';
+    if (lang || !/^\s*[{[]/.test(body)) return null;
+    try { JSON.parse(body); return 'json'; } catch { return null; }
+}
+
+// 键名连同它前面的缩进、列表的横杠、后面的冒号一起算结构,模型只看得见值。
+const KEY_RES = {
+    yaml: /^[ \t]*(?:(?:-[ \t]+)*(?:"[^"\n]*"|'[^'\n]*'|[^\s#\-"'[\]{}&*!|>%@`,][^\n:#]{0,60}?)[ \t]*:(?=[ \t]|$)|(?:-[ \t]+)+)/gm,
+    json: /(?:^[ \t]*)?"(?:[^"\\\n]|\\.)*"\s*:/gm,
+    ini: /^[ \t]*(?:\[[^\]\n]+\][ \t]*$|[^\s=#;[][^=\n]{0,60}?[ \t]*=)/gm,
+};
+
+/** 一段数据里键名(和结构记号)的位置:[[start, end)],相对这一段。 */
+export function keySpans(core, kind) {
+    const re = KEY_RES[kind];
+    return re ? [...String(core).matchAll(re)].map(m => [m.index, m.index + m[0].length]) : [];
+}
 
 /** 样式 / 脚本里有没有给人读的字(脚本里写着的台词、样式里 content 的文字)。注释不算。 */
 function codeHasText(name, code) {
@@ -203,11 +231,40 @@ export function classifyParagraph(core) {
     return null;
 }
 
-/** 把段内的行内标签与注释换成 ⟦1⟧ ⟦2⟧…;tokens[k-1] 是第 k 个占位符对应的原文。 */
-export function maskInline(core) {
+/**
+ * 把段内的行内标签与注释换成 ⟦1⟧ ⟦2⟧…;tokens[k-1] 是第 k 个占位符对应的原文。
+ * 行首的段落编号写法也换掉。spans 是另外要保管的位置 [[start, end)](数据的键名、美化正则认的字,见 guard.js)。
+ * 后两种是「结构」:原文里它在行首的,记进 bol(占位符编号),收译文时据此把行结构摆回去(见 translate.js 的 restoreLines)。
+ */
+export function maskInline(core, spans = []) {
+    const s = String(core);
+    const marks = [];
+    for (const m of s.matchAll(INLINE_RE)) marks.push({ a: m.index, b: m.index + m[0].length, hard: false });
+    for (const m of s.matchAll(MARK_LINE_RE)) marks.push({ a: m.index + m[0].length - m[1].length, b: m.index + m[0].length, hard: true });
+    for (const [a, b] of spans) if (b > a && a >= 0 && b <= s.length) marks.push({ a, b, hard: true });
+    marks.sort((x, y) => x.a - y.a || y.b - x.b);
     const tokens = [];
-    const masked = String(core).replace(INLINE_RE, (m) => { tokens.push(m); return `⟦${tokens.length}⟧`; });
-    return { masked, tokens };
+    const bol = [];
+    let masked = '';
+    let pos = 0;
+    for (let i = 0; i < marks.length; i++) {
+        const cur = { ...marks[i] };
+        // 交叠的并成一个
+        while (i + 1 < marks.length && marks[i + 1].a < cur.b) { i++; cur.b = Math.max(cur.b, marks[i].b); cur.hard ||= marks[i].hard; }
+        tokens.push(s.slice(cur.a, cur.b));
+        if (cur.hard && !s.slice(s.lastIndexOf('\n', cur.a - 1) + 1, cur.a).trim()) bol.push(tokens.length);
+        masked += s.slice(pos, cur.a) + `⟦${tokens.length}⟧`;
+        pos = cur.b;
+    }
+    masked += s.slice(pos);
+    return bol.length ? { masked, tokens, bol } : { masked, tokens };
+}
+
+/** 给一个已切好的段落再加几处要保管的位置(相对这一段),重新算占位。整块送翻的网页不动。 */
+export function remask(unit, spans) {
+    if (unit.page || !spans?.length) return unit;
+    delete unit.bol;
+    return Object.assign(unit, maskInline(unit.core, [...(unit.keys || []), ...spans]));
 }
 
 // 网页里要换成占位符的东西,比段内多两样:doctype,和空行(空行换成内容为空的占位符,收拾译文时才不会被压掉)。
@@ -273,7 +330,8 @@ function splitRegion(src, region, comments) {
         const body = src.slice(a, b);
         const kind = blockKind(f.info, body);
         if (kind === 'text') {
-            pieces.push({ start: at(f.start), end: a, skip: 'fence' }, ...splitText(src, a, b, comments), { start: b, end: at(f.end), skip: 'fence' });
+            const data = dataKind(f.info, body);
+            pieces.push({ start: at(f.start), end: a, skip: 'fence' }, ...splitText(src, a, b, comments).map(x => ({ ...x, data })), { start: b, end: at(f.end), skip: 'fence' });
         } else if (kind === 'page' && pageHasText(body)) {
             pieces.push({ start: at(f.start), end: a, skip: 'fence' }, { start: a, end: b, page: true }, { start: b, end: at(f.end), skip: 'fence' });
         } else pieces.push({ start: at(f.start), end: at(f.end), skip: 'code' });
@@ -292,7 +350,7 @@ function pageHasText(code) {
 /**
  * 切分一楼。返回:
  *   mode / reason / regions:同 findRegions
- *   paras: 区域内全部段落 [{ start, end, core, skip, page?, fp?, masked?, tokens? }]
+ *   paras: 区域内全部段落 [{ start, end, core, skip, page?, fp?, masked?, tokens?, bol?, keys? }]
  *          start/end 是去掉首尾空白之后的段落正文在原文里的位置;page = 整块送翻的网页
  *   units: 要送翻的段落(paras 里 skip 为 null 的那些)
  * plainCut:v0.2.2 及以前的切法——只按空行切,不认代码块。旧译文是按那种段落存的,只给旧记录用(见 store.segFor)。
@@ -312,7 +370,13 @@ export function segment(mes, tags, { plainCut = false } = {}) {
             const skip = p.skip || classifyParagraph(core);
             const para = { start, end, core, skip: p.page ? null : skip };
             if (p.page) para.page = true;
-            if (!para.skip) Object.assign(para, { fp: paraFingerprint(core) }, p.page ? maskPage(core) : maskInline(core));
+            if (!para.skip) {
+                const keys = p.data ? keySpans(core, p.data) : [];
+                if (keys.length) para.keys = keys;
+                Object.assign(para, { fp: paraFingerprint(core) }, p.page ? maskPage(core) : maskInline(core, keys));
+                // 数据里去掉键名之后只剩数字、符号的段落:没有要翻的字
+                if (keys.length && !HAS_LETTER_RE.test(para.masked.replace(PLACEHOLDER_RE, ''))) para.skip = 'symbol';
+            }
             paras.push(para);
         }
     }

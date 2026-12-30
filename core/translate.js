@@ -140,6 +140,19 @@ export function parseReply(raw, count = 0) {
 /** 译文收拾:去首尾空白,段内空行压成单个换行(装回后再切分时段落结构不变)。 */
 export const tidyTranslation = (s) => String(s ?? '').trim().replace(/\n[ \t　]*(?:\n[ \t　]*)+/g, '\n');
 
+/**
+ * 把行结构摆回去。bol 里的占位符(键名、美化正则认的字、行首编号)在原文里都是一行的开头:
+ * 译文里它前面多了缩进就去掉,被接到上一行后面就另起一行。别的占位符不动。
+ */
+export function restoreLines(text, bol) {
+    if (!bol?.length || typeof text !== 'string') return text;
+    const heads = new Set(bol.map(String));
+    return text.replace(/[ \t　]*⟦(\d+)⟧/g, (m, k, at, all) => {
+        if (!heads.has(k)) return m;
+        return at === 0 || all[at - 1] === '\n' ? `⟦${k}⟧` : `\n⟦${k}⟧`;
+    });
+}
+
 function placeholderOk(src, out) {
     const want = [...src.matchAll(PLACEHOLDER_RE)].map(m => m[1]).sort();
     const got = [...out.matchAll(PLACEHOLDER_RE)].map(m => m[1]).sort();
@@ -193,7 +206,7 @@ const errText = (err) => String(err?.message || err?.error?.message || err);
 
 /**
  * 跑一次翻译任务。
- *   units: [{ fp, masked, tokens, page? }]
+ *   units: [{ fp, masked, tokens, page?, bol? }]
  *   call(systemPrompt, userContent) → Promise<string>:模型调用;抛错 = 调用本身失败,不重试
  *   lang: 残留检查的种类,同 judge
  *   settled: 这一楼里不归本次翻的段落数(只用来算「大部分原样返回」的比例)
@@ -220,7 +233,7 @@ export async function translateUnits(units, { call, prompt = '', lang = 'ja', gl
         const parsed = parseReply(raw, list.length);
         const bad = [];
         list.forEach((u, i) => {
-            const text = parsed.get(i + 1);
+            const text = restoreLines(parsed.get(i + 1), u.bol);
             const visible = u.page ? (t) => pageText(unmask(t, u.tokens || [])) : (t) => t;
             const why = judge(u.masked, text, lang, visible);
             const echo = !!why && tidyTranslation(text) === u.masked.trim();

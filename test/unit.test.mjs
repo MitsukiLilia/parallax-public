@@ -1153,3 +1153,90 @@ test('导出:处理指令去掉、实体还原、数据块里的 title 留着、
     assert.equal(stripMarkup('<!DOCTYPE html><html><head><title>面板</title><meta charset="utf-8"></head><body><p>正文</p></body></html>'), '正文');
     assert.equal(stripMarkup('<table><tr><th>星期</th><th>值班人</th></tr><tr><td>周一</td><td>角色甲</td></tr></table>'), '星期　值班人\n周一　角色甲');
 });
+
+// ── v0.2.4:键名、美化正则认的字、行首编号由插件保管 ──
+
+import { keySpans, dataKind } from '../core/segment.js';
+import { restoreLines } from '../core/translate.js';
+import { regexLiterals, compileGuards, guardRanges, guardUnits } from '../core/guard.js';
+
+/** 假模型:把每段里的假名词换成中文,占位符照抄;fn 可以另外糟蹋一下译文。 */
+const fakeModel = (fn = (t) => t) => async (sys, user) => {
+    const parts = user.split(/^\[\[(\d+)\]\]\n/m).slice(1);
+    let out = '<parallax_output>\n';
+    for (let i = 0; i < parts.length; i += 2) out += `[[${parts[i]}]]\n${fn(parts[i + 1].trim().replace(/[ぁ-ゖァ-ヺー]+/g, '译'))}\n`;
+    return `${out}</parallax_output>`;
+};
+
+test('数据:yaml 的键名、缩进和列表横杠不送翻,只翻值;只剩数字的段落不送', async () => {
+    const mes = ['```yaml', 'なまえ: 角色甲のともだち', 'きぶん: うれしい', 'もちもの:', '  - かさ', '  - ほん: ふるい', '', 'たいりょく: 10', 'まりょく: 5', '```'].join('\n');
+    const seg = segment(mes, []);
+    assert.equal(seg.units.length, 1);
+    const u = seg.units[0];
+    assert.equal(u.masked, '⟦1⟧ 角色甲のともだち\n⟦2⟧ うれしい\n⟦3⟧\n⟦4⟧かさ\n⟦5⟧ ふるい');
+    assert.deepEqual(u.tokens, ['なまえ:', 'きぶん:', 'もちもの:', '  - ', '  - ほん:']);
+    assert.equal(seg.paras.find(p => p.core.startsWith('たいりょく')).skip, 'symbol');
+    let sent = '';
+    const res = await translateUnits(seg.units, { call: async (s, user) => { sent = user; return fakeModel()(s, user); } });
+    assert.ok(!/なまえ|きぶん|もちもの|ほん/.test(sent));
+    const shown = assemble(mes, [], Object.fromEntries(res.done));
+    assert.equal(shown, ['```yaml', 'なまえ: 角色甲译', 'きぶん: 译', 'もちもの:', '  - 译', '  - ほん: 译', '', 'たいりょく: 10', 'まりょく: 5', '```'].join('\n'));
+});
+
+test('数据:json 的键名不送翻;没有标注的代码块能当 JSON 读才算数据;台词样子的文字块不算', () => {
+    const body = '{\n  "なまえ": "角色甲のいえ",\n  "かず": 3\n}';
+    assert.equal(dataKind('', body), 'json');
+    assert.equal(dataKind('', '角色甲: こんにちは\n角色乙: やあ'), null);
+    assert.equal(dataKind('toml', ''), 'ini');
+    const u = segment(`\`\`\`json\n${body}\n\`\`\``, []).units[0];
+    assert.equal(u.masked, '{\n⟦1⟧ "角色甲のいえ",\n⟦2⟧ 3\n}');
+    assert.deepEqual(keySpans('[せつ]\nなまえ = "あ"', 'ini').length, 2);
+    // 没放进数据代码块的「名字: 台词」照常整行翻
+    assert.equal(segment('角色甲: こんにちは', []).units[0].masked, '角色甲: こんにちは');
+});
+
+test('行首编号:原文里行首的 [[1]]、【2】、[3] 换成占位符,不会被当成新一段吞掉', async () => {
+    const mes = '[[1]] はじまり\n[[2]] つづき\n\n【1】みだし\nほんぶん [[9]] はそのまま';
+    const seg = segment(mes, []);
+    assert.equal(seg.units[0].masked, '⟦1⟧ はじまり\n⟦2⟧ つづき');
+    assert.equal(seg.units[1].masked, '⟦1⟧みだし\nほんぶん [[9]] はそのまま');
+    const res = await translateUnits(seg.units, { call: fakeModel() });
+    assert.equal(res.failed.size, 0);
+    assert.equal(assemble(mes, [], Object.fromEntries(res.done)), '[[1]] 译\n[[2]] 译\n\n【1】译\n译 [[9]] 译');
+});
+
+const CARD_SCRIPTS = [
+    { findRegex: '/<memo>\\s*とき：(.*?)\\s*\\n\\s*ところ：(.*?)\\s*\\n\\s*できごと：([\\s\\S]*?)\\s*<\\/memo>/g', replaceString: '', markdownOnly: true, placement: [2] },
+    { findRegex: '/つぼみ｜(.+?)｜(.+)\\n?/g', replaceString: '', markdownOnly: true, placement: [2] },
+    { findRegex: '/<memo>\\s*([\\s\\S]*?)\\s*<\\/memo>/g', replaceString: '', markdownOnly: true, placement: [2] },
+    { findRegex: '/角色甲/g', replaceString: '<b>角色甲</b>', markdownOnly: true, placement: [2] },
+    { findRegex: '/おわり：(.*)/g', replaceString: '', markdownOnly: true, placement: [2], disabled: true },
+    { findRegex: '/まとめ：(.*)/g', replaceString: '', promptOnly: true, placement: [2] },
+];
+
+test('美化正则:源码里写死的字按顺序取出来;带量词的字、字符组、记号不算', () => {
+    assert.deepEqual(regexLiterals('<memo>\\s*とき：(.*?)\\n(?:はな|つぼみ)｜[あ-ん]+x?y\\/z'), ['<memo>', 'とき：', 'はな', 'つぼみ', '｜', 'y/z']);
+    assert.deepEqual(regexLiterals('a{2,3}b\\u3042\\.c'), ['bあ.c']);
+});
+
+test('美化正则:认的字不送翻、原样留在原位,卡片还能认出来;合并的行摆回去;关掉的、只管提示词的、整处都是写死的字的不管', async () => {
+    const guards = compileGuards(CARD_SCRIPTS);
+    assert.equal(guards.length, 3);
+    const mes = '<memo>\nとき：あさ\nところ：角色甲のいえ\nできごと：あめがふった。\n</memo>\n\n<list>\nつぼみ｜かさをわすれた｜だいいち\nつぼみ｜まどがあいている｜だいに\n</list>\n\nおわり：またあした\nまとめ：角色甲はねむい';
+    assert.deepEqual(guardRanges(mes, guards).map(([a, b]) => mes.slice(a, b)), ['とき：', 'ところ：', 'できごと：', 'つぼみ｜', '｜', 'つぼみ｜', '｜']);
+    const seg = segment(mes, ['memo', 'list']);
+    guardUnits(seg.units, mes, guards);
+    assert.equal(seg.units[0].masked, '⟦1⟧あさ\n⟦2⟧角色甲のいえ\n⟦3⟧あめがふった。');
+    assert.equal(seg.units[1].masked, '⟦1⟧かさをわすれた⟦2⟧だいいち\n⟦3⟧まどがあいている⟦4⟧だいに');
+    // 模型把几行接成了一行、还加了缩进:行首的那几个摆回去,行中间的不动
+    const res = await translateUnits(seg.units, { call: fakeModel(t => t.replace(/\n/g, ' ')) });
+    assert.equal(res.failed.size, 0);
+    const shown = assemble(mes, ['memo', 'list'], Object.fromEntries(res.done));
+    assert.equal(shown, '<memo>\nとき：译\nところ：角色甲译\nできごと：译。\n</memo>\n\n<list>\nつぼみ｜译｜译\nつぼみ｜译｜译\n</list>\n\nおわり：またあした\nまとめ：角色甲はねむい');
+    for (const s of CARD_SCRIPTS.slice(0, 2)) assert.ok(new RegExp(s.findRegex.slice(1, -2), 'g').test(shown));
+    // 整楼翻译时,关掉的和只管提示词的正则认的字照常翻
+    const whole = segment(mes, []);
+    guardUnits(whole.units, mes, guards);
+    assert.equal(whole.units.at(-1).masked, 'おわり：またあした\nまとめ：角色甲はねむい');
+    assert.equal(restoreLines('a ⟦1⟧b\n  ⟦2⟧c ⟦3⟧', [1, 2]), 'a\n⟦1⟧b\n⟦2⟧c ⟦3⟧');
+});

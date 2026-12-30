@@ -7,6 +7,7 @@ import { getSettings, presetTags, currentCharacter, effectiveLang } from './sett
 import { callLLM, llmOptsFrom } from './llm.js';
 import { mergeGlossary, translateUnits } from './translate.js';
 import { assemble, segment } from './segment.js';
+import { compileGuards, guardUnits } from './guard.js';
 import * as store from './store.js';
 import { status, emitChange, pushNotice } from './bus.js';
 
@@ -18,6 +19,7 @@ const env = {
     afterNotify: null,     // (mesId) => void:通知发完、display_text 放回之后(刷新按钮用)
     renderedIds: null,     // () => number[]:当前已渲染到页面上的楼号
     call: null,            // 测试用:替换模型调用 (ctx, system, user, settings) => Promise<string>
+    regexScripts: null,    // (ctx) => 酒馆里正在生效的正则脚本:美化正则认的字由插件保管,不送翻(见 guard.js)
 };
 export function configure(opts) { Object.assign(env, opts); }
 
@@ -310,6 +312,8 @@ async function runTask(task) {
     const lang = effectiveLang(ctx, s);
     // 旧切法的段落里可能混着围栏和代码:拆成小段去翻,回来再拼回那一段,围栏和代码原样在原位
     const sent = units.flatMap(u => u.parts || [u]);
+    try { guardUnits(sent, m.mes, compileGuards(env.regexScripts?.(ctx))); }
+    catch (err) { console.warn('[Parallax] 读取美化正则失败,这次照普通文字翻', err); }
     const res = await translateUnits(sent, {
         call, prompt: lang.prompt, lang: lang.residue, glossary, batchChars: s.batchChars,
         settled: Math.max(0, seg.units.length - units.length),

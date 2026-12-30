@@ -8,13 +8,24 @@ import { createSegEdit } from './ui/segedit.js';
 import { ICON_MENU, ICON_FLOOR, ICON_EDIT_TR } from './ui/icons.js';
 
 // 自报家门:排查「更新了却在跑旧码」时,控制台比对版本号即知真伪。
-export const PARALLAX_VERSION = '0.2.3';
+export const PARALLAX_VERSION = '0.2.4';
 globalThis.__PARALLAX_VERSION = PARALLAX_VERSION;
 console.info(`[Parallax] v${PARALLAX_VERSION} 已加载`);
 
 const getCtx = () => globalThis.SillyTavern.getContext();
 const BTN = 'parallax-mes-btn';
 const EDIT_BTN = 'parallax-edit-btn';
+
+// 酒馆的正则扩展:取「现在生效的正则脚本」用。取不到(酒馆太旧、路径变了)就只读全局的那一组。
+let regexEngine = null;
+import(new URL('../../regex/engine.js', import.meta.url).href).then((m) => { regexEngine = m; }).catch(() => {});
+
+function regexScripts(ctx) {
+    const ext = ctx.extensionSettings || {};
+    if (ext.disabledExtensions?.includes?.('regex')) return [];
+    if (typeof regexEngine?.getRegexScripts === 'function') return regexEngine.getRegexScripts({ allowedOnly: true });
+    return Array.isArray(ext.regex) ? ext.regex : [];
+}
 
 let panel = null;
 let segEdit = null; // 按段手改译文的编辑态(ui/segedit.js)
@@ -211,7 +222,7 @@ function refreshAllButtons() {
 
 function main() {
     segEdit = createSegEdit({ getCtx, mesEl, onState: (id) => updateButton(getCtx(), id) });
-    gate.configure({ getCtx, redraw, renderedIds, afterNotify: (id) => updateButton(getCtx(), id) });
+    gate.configure({ getCtx, redraw, renderedIds, regexScripts, afterNotify: (id) => updateButton(getCtx(), id) });
     panel = createPanel({ getCtx, onChanged: refreshAllButtons });
     const ctx = getCtx();
     getSettings(ctx);
